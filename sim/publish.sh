@@ -14,7 +14,7 @@
 set -euo pipefail
 
 # The files of the page this script owns in the site's rebirth/ folder.
-PAGE_FILES="index.html app.js artist.js device.js rig.js acid.js dsp.js sh101.js sh101_cpu.js sh101_rom.js midi_songs.js midi_clips.js core.js version.js three.js handmodel.js handrig.js handplan.js handlayer.js notices.txt"
+PAGE_FILES="index.html app.js sampler.js studio.json artist.js device.js rig.js acid.js dsp.js sh101.js sh101_cpu.js sh101_rom.js midi_songs.js midi_clips.js core.js version.js three.js handmodel.js handrig.js handplan.js handlayer.js notices.txt"
 # Of those, the scripts app.js loads itself (the hands), not index.html.
 LOADED_BY_APP="three.js handmodel.js handrig.js handplan.js handlayer.js"
 SONG_LIBRARY="songs/twisted"
@@ -82,12 +82,12 @@ corresponding source of that build, under the GNU General Public License v3.0
   checks its SHA-256. The file picker is available if the download fails.
 - \`sim/build.sh\`: builds the native core and the two WebAssembly modules.
 - \`sim/test/\`, \`sim/check.sh\`: checks. The Node checks load the page scripts
-  from \`sim/web/\`: copy \`index.html\` and the \`.js\` files from one level up
+  from \`sim/web/\`: copy \`index.html\`, \`studio.json\` and the \`.js\` files from one level up
   into \`sim/web/\` first (without the \`?v=\` the page adds to their names).
 - \`sim/README.md\`: what is real, what is modelled, and what the simulator does not show.
 - \`sim/vendor/\`: how \`three.js\` and \`handmodel.js\` one level up are built.
 
-The page scripts (\`app.js\`, \`artist.js\`, \`device.js\`, \`rig.js\`, \`acid.js\`,
+The page scripts (\`app.js\`, \`sampler.js\`, \`artist.js\`, \`device.js\`, \`rig.js\`, \`acid.js\`,
 \`sh101.js\`, \`sh101_rom.js\`, \`handrig.js\`, \`handplan.js\`, \`handlayer.js\`) are
 served as written, one level up. \`dsp.js\` there is the x0xb0x filter model from
 [x0xb0x VCF Bench](https://github.com/cozycactus/x0xb0x-vcf-bench), copied

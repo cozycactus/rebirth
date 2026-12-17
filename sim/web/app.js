@@ -9,7 +9,9 @@
   const MAX_STEP_S = 0.05;        // most device time one tick may add; under the look-ahead
   const $ = id => document.getElementById(id);
   const deviceEl = $('device');
-  const requestedSong = new URLSearchParams(location.search).get('song');
+  const query = new URLSearchParams(location.search);
+  const requestedSong = query.get('song');
+  const isRequested = song => song?.id === requestedSong || (song?.bank?.id && song.bank.id === requestedSong);
 
   let device, hands, rig = null, ctx = null;
   let playhead = -LOOKAHEAD_US;   // device time that is audible now
@@ -57,6 +59,21 @@
   function clearSolo() {
     soloPart = null;
     document.querySelectorAll('.part-solo input').forEach(box => { box.checked = false; });
+  }
+
+  let bankSongs = [], bankControls = null, loadingBank = null;
+  const BANK_AHEAD_US = 220000;
+  let previousMode = null;
+  const savedKnobs = new Map();
+
+  function restoreBankKnobs() {
+    if (!rig) return;
+    for (const [id, value] of savedKnobs) {
+      delete anims[id];
+      rig.setParam(id, value);
+      if (sliders[id]) sliders[id].value = value;
+    }
+    savedKnobs.clear();
   }
   const knobAngle = [0, 0];
   const anims = {};               // rig knob moves in progress, for the sliders
@@ -409,7 +426,7 @@
     feedback: 'Обратная связь общей задержки: сколько раз повторяется эхо.',
     level: 'Уровень в общем миксе.',
   };
-  const NOT_DEVICE = '\nЭто ручка синтезатора, не прибора: прибор CC не шлёт.';
+  const NOT_DEVICE = '\nРучка синтезатора. Сэмплер может автоматизировать фильтры через MIDI CC.';
   const lampHot = new Array(STRIPS.length - 1).fill(0);
   const sliders = {};             // rig knob id -> something with a `value`: a range input or a drawn knob
   const meters = [];              // what drawStatus keeps moving: () => void
@@ -818,11 +835,13 @@
   const importStatus = message => { $('midi-import-status').textContent = message; };
   function selectedMidiSong() {
     const value = $('show-song').value;
+    if (value.startsWith('bank:')) return bankSongs[Number(value.slice(5))];
     return value.startsWith('midi:') ? importedSongs[Number(value.slice(5))] : null;
   }
 
   function fullMidiSong() {
     if (midiRun) return midiRun.player ? midiRun.song : null;
+    if (selectedMidiSong()?.bank) return null;
     if (phase === 'prep' || phase === 'live') return null;
     return $('midi-song-mode').value === 'full' ? selectedMidiSong() : null;
   }
@@ -848,6 +867,24 @@
 
   function showMidiTracks(song) {
     $('midi-song-settings').hidden = !song;
+    const bank = Boolean(song?.bank);
+    $('bank-panel').hidden = $('bank-automation').hidden = !bank;
+    $('bank-panel').closest('.card').classList.toggle('has-bank', bank);
+    $('midi-song-mode').disabled = bank;
+    if (bank) {
+      previousMode ??= $('midi-song-mode').value;
+      $('midi-song-mode').value = 'firmware';
+      bankControls = InstrumentBank.controls(song, query.get('kick') === '909' ? 'synth' : 'hit');
+    } else if (previousMode !== null) {
+      $('midi-song-mode').value = previousMode;
+      previousMode = null;
+      bankControls = null;
+      $('phase').textContent = 'Готово к запуску.';
+      restoreBankKnobs();
+    }
+    for (const id of ['show-form', 'show-prep', 'show-hands', 'show-variant']) {
+      $(id).closest('.row').style.display = bank ? 'none' : '';
+    }
     for (const id of ['show-form', 'show-prep', 'prep-speed', 'show-variant']) $(id).disabled = !!song;
     const list = $('midi-song-tracks');
     list.replaceChildren();
@@ -1006,8 +1043,10 @@
         importedSongs.forEach((song, i) => group.appendChild(new Option(song.title + ' · ' +
           Math.round(song.bpm) + ' BPM · ' + song.tracks.length + ' дор.', 'midi:' + i)));
         const index = importedSongs.findIndex(song => song.id === requestedSong);
-        if (index >= 0 || !fromLocal) select.value = 'midi:' + Math.max(0, index);
-        select.dispatchEvent(new Event('change'));
+        if (!fromLocal || !selectedMidiSong()?.bank) {
+          if (index >= 0 || !fromLocal) select.value = 'midi:' + Math.max(0, index);
+          select.dispatchEvent(new Event('change'));
+        }
         const count = importedSongs.flatMap(song => song.tracks).filter(part => part.patch).length;
         importStatus('Загружено песен: ' + importedSongs.length + ' · привязано пресетов TAL: ' + count +
           (result.unmatched.length ? ' · без совпадения: ' + result.unmatched.map(p => p.file).join(', ') : ''));
@@ -1050,10 +1089,25 @@
         return;
       }
     }
-    if (location.protocol === 'https:' || location.protocol === 'http:') {
-      try {
-        await loadBundledLibrary();
-      } catch (error) { importStatus(error.message); }
+    try {
+      bankSongs = await InstrumentBank.load();
+      if (bankSongs.length) {
+        const banks = document.createElement('optgroup');
+        banks.label = 'Виртуальные инструменты';
+        bankSongs.forEach((song, i) => banks.appendChild(
+          new Option(song.bank.artist + ' — ' + song.title + ' · ' + song.bpm.toFixed(3) + ' BPM', 'bank:' + i)));
+        select.insertBefore(banks, group);
+        const i = bankSongs.findIndex(isRequested);
+        if (i >= 0) {
+          select.value = 'bank:' + i;
+          select.dispatchEvent(new Event('change'));
+        }
+      }
+    } catch (error) { importStatus(error.message); }
+    if (!$('sampler-catalog') && (location.protocol === 'https:' || location.protocol === 'http:')) {
+      // A direct Studio link can start while the Twisted presets load.
+      const library = loadBundledLibrary().catch(error => importStatus(error.message));
+      if (!selectedMidiSong()?.bank) await library;
     }
   }
 
@@ -1533,6 +1587,17 @@
       return;
     }
     const channel = m.status & 15, kind = m.status & 0xF0;
+    let replaceKick = false;
+    if (midiRun?.sampler && sounding()) {
+      const cc = InstrumentBank.controller(m.status, m.d1, m.d2);
+      if (cc && ($('bank-cc').checked || m.d1 === 7)) {
+        const [id, value, ramp] = cc;
+        rig.setParam(id, value, audioTime(m.t), ramp);
+        if (sliders[id]) anims[id] = { from: +sliders[id].value, to: value,
+          start: performance.now() + (m.t - playhead) / 1000, dur: ramp * 1000 };
+      }
+      replaceKick = midiRun.sampler.midi(m, audioTime(m.t));
+    }
     if (padsRun?.channels.has(channel)) {
       // A Note Off reaches the voice even with the sound off, so nothing
       // hangs when it comes back on; Stop lets go of whatever is still held.
@@ -1541,7 +1606,7 @@
       else if (off) padsRun.held.delete(key);
       if (sounding() || off) padsRun.player.midi({ track: channel, status: m.status, d1: m.d1, d2: m.d2 },
                                                  sounding() ? audioTime(m.t) : ctx.currentTime);
-    } else if (sounding()) rig.midi(m.status, m.d1, m.d2, audioTime(m.t));
+    } else if (sounding() && !replaceKick) rig.midi(m.status, m.d1, m.d2, audioTime(m.t));
     if (kind === 0x90 && m.d2 > 0) {
       const inst = stripOf(channel, m.d1);
       if (inst !== undefined) flashStrip(inst, m.t);
@@ -1678,7 +1743,12 @@
     const ownForm = () => {
       const midiSong = selectedMidiSong();
       showMidiTracks(midiSong);
-      if (midiSong) { $('midi-library').open = true; return; }
+      if (!$('show-start').disabled) $('show-start').textContent = midiSong?.bank ? '▶ Сыграть' : '▶ Сыграть гоа-сет';
+      if (midiSong) {
+        $('midi-library').open = !midiSong.bank;
+        if (midiSong.bank) $('phase').textContent = 'Готово к запуску · MIDI Song';
+        return;
+      }
       const form = Artist.FORMS.find(f => f.id === Artist.SONGS[+songs.value].form);
       own.textContent = 'как задумано для песни: «' + form.title + '»';
     };
@@ -1749,7 +1819,8 @@
     // A tick that comes late (a busy page, a hidden tab) advances the device by
     // less than the look-ahead, so nothing it produces is already in the past:
     // the music slows for a moment instead of playing a bunch of notes at once.
-    const dt = Math.min(Math.max(w - lastWall, 0), MAX_STEP_S);
+    const limit = midiRun?.sampler ? BANK_AHEAD_US / 1e6 - .02 : MAX_STEP_S;
+    const dt = Math.min(Math.max(w - lastWall, 0), limit);
     lastWall = w;
     if (midiRun?.player) {
       const { player, song, start } = midiRun;
@@ -1795,7 +1866,7 @@
       return;
     }
     playhead += dt * 1e6;
-    runTo(playhead + LOOKAHEAD_US);
+    runTo(playhead + (midiRun?.sampler ? BANK_AHEAD_US : LOOKAHEAD_US));
     if (phase === 'live' && playhead > show.end) endShow('Сет сыгран. Прибор остался в том состоянии, в котором его оставил артист.');
   }
 
@@ -1811,6 +1882,10 @@
   function startShow() {
     // A song is media playback, which iOS can play in silent mode.
     if (ctx && navigator.audioSession) navigator.audioSession.type = 'playback';
+    if (rig && ctx) {
+      rig.synthOutput.gain.cancelScheduledValues(ctx.currentTime);
+      rig.synthOutput.gain.setTargetAtTime(1, ctx.currentTime, .004);
+    }
     const imported = selectedMidiSong();
     if (imported) { startMidiSong(imported); return; }
     startAudio();
@@ -1840,9 +1915,9 @@
 
   async function startMidiSong(song) {
     const request = ++launchSerial;
-    const firmware = $('midi-song-mode').value === 'firmware';
+    const firmware = !!song.bank || $('midi-song-mode').value === 'firmware';
     const performed = $('midi-song-mode').value === 'live';
-    const pads = $('midi-song-mode').value === 'pads' || performed;
+    const pads = !firmware && ($('midi-song-mode').value === 'pads' || performed);
     stopPads();
     $('show-start').disabled = true;
     $('show-stop').disabled = false;
@@ -1908,8 +1983,42 @@
           planHands();
         }
       } else if (firmware) {
+        if (song.bank) {
+          if (!rig) throw Error('Нет звукового движка.');
+          $('show-song').disabled = $('midi-folder').disabled = true;
+          phase = 'bank-loading';
+          $('phase').textContent = 'Настраиваю виртуальные инструменты…';
+          song = InstrumentBank.section(song, bankControls.start);
+          const sampler = new InstrumentBank.Player(ctx, rig, song, bankControls);
+          loadingBank = sampler;
+          bankControls.attach(sampler);
+          sampler.update();
+          const modes = await Promise.all([rig.ready, ...Object.values(rig.sh101).map(v => v.ready)]);
+          if (request !== launchSerial) return;
+          $('synth-status').textContent = modes.includes('none') ? 'Часть синтезаторов недоступна.' :
+            (modes.includes('inline') ? 'Web Audio' : 'AudioWorklet') + ' · 303 + SH-101 + 909';
+          rig.setTempo(song.bpm, ctx.currentTime);
+          // Snapshot automated knobs as well as the static patch.
+          const ids = new Set(Object.keys(song.bank.patch));
+          for (const e of song.events) {
+            const c = InstrumentBank.controller(e.status, e.d1, e.d2);
+            if (c) ids.add(c[0]);
+          }
+          for (const id of ids) {
+            if (!savedKnobs.has(id) && rig.knobs.has(id)) savedKnobs.set(id, rig.getParam(id));
+          }
+          for (const [id, value] of Object.entries(song.bank.patch)) {
+            if (!rig.knobs.has(id)) continue;
+            rig.setParam(id, value, ctx.currentTime, .008);
+            delete anims[id];
+            if (sliders[id]) sliders[id].value = value;
+          }
+          playhead = device.now() - BANK_AHEAD_US;
+          lastWall = wall();
+        }
         if (!device.openMidiSong(firmwareMidiImage(song))) throw Error('Прошивка отклонила образ MIDI Song.');
-        midiRun = { song, firmware, start: device.now() };
+        midiRun = { song, firmware, start: device.now(), sampler: loadingBank };
+        loadingBank = null;
         phase = 'midi-firmware';
         refreshMidiParts();
         // PLAY, just as on the loaded hardware.
@@ -1978,6 +2087,13 @@
     if (phase === 'prep') stopPads();   // stopped before the song was loaded
     if (loadingPlayer) { loadingPlayer.stop(ctx.currentTime); loadingPlayer = null; }   // ... or while it waits
     midiRun?.player?.stop(ctx.currentTime);
+    if (loadingBank || midiRun?.sampler) {
+      (loadingBank || midiRun.sampler).stop();
+      loadingBank = null;
+      bankControls.attach(null);
+      $('show-song').disabled = $('midi-folder').disabled = false;
+      $('phase').textContent = message || 'Остановлено.';
+    }
     midiRun = null;
     hands.clear();
     releaseAll();
@@ -1989,13 +2105,17 @@
     if (handLayer) handLayer.drop();
     playhead = device.now() - LOOKAHEAD_US;
     $('show-start').disabled = false;
+    $('show-start').textContent = selectedMidiSong()?.bank ? '▶ Сыграть' : '▶ Сыграть гоа-сет';
     $('show-stop').disabled = true;
     if (ctx && navigator.audioSession) navigator.audioSession.type = 'auto';
-    if (message) say('info', message);
+    if (message) {
+      say('info', message);
+      if (selectedMidiSong()?.bank) $('phase').textContent = message;
+    }
   }
   // A hand on the panel during the show takes it away from the artist.
   function takeOver() {
-    if (phase === 'prep' || phase === 'live' || phase === 'midi-loading') endShow('Артист остановлен: управление у вас.');
+    if (phase === 'prep' || phase === 'live' || phase === 'midi-loading' || phase === 'bank-loading') endShow('Артист остановлен: управление у вас.');
   }
   function reboot() {
     launchSerial++;               // a start still waiting for the audio gives up
@@ -2018,7 +2138,14 @@
   function drawStatus() {
     const info = device.inspect();
     $('m-time').textContent = (device.now() / 1e6).toFixed(1) + ' с';
-    $('m-state').textContent = ['стоп', 'играет', 'пауза'][info.state] + ', ' + info.bpm.toFixed(1) + ' BPM';
+    const transport = ['стоп', 'играет', 'пауза'][info.state];
+    if (midiRun) {
+      const us = midiRun.firmware ? device.now() - midiRun.start : (ctx.currentTime - midiRun.start) * 1e6;
+      const bpm = InstrumentBank.tempoAt(midiRun.song, Math.max(0, us));
+      $('m-state').textContent = (midiRun.firmware ? transport : 'играет') + ', ' + bpm.toFixed(3) + ' BPM · MIDI Song';
+    } else {
+      $('m-state').textContent = !info.state && selectedMidiSong() ? transport : transport + ', ' + info.bpm.toFixed(1) + ' BPM';
+    }
     $('m-speed').textContent = phase === 'prep' ? (speed === Infinity ? 'мгновенно' : '×' + speed) : '×1';
     $('m-audio').textContent = !ctx ? 'недоступен' : ctx.state === 'running' ? 'включён' : 'выключен';
     $('audio-toggle').textContent = ctx && ctx.state === 'running' ? '🔇 Выключить звук' : '🔊 Включить звук';
@@ -2038,10 +2165,30 @@
     else if (midiRun) {
       const { song, firmware, start } = midiRun;
       const microseconds = firmware ? Math.max(0, device.now() - start) : Math.max(0, (ctx.currentTime - start) * 1e6);
-      if (firmware && microseconds > 150000 && info.state === 0) { endShow('MIDI Song остановлена.'); return; }
-      $('phase').textContent = (firmware ? 'MIDI Song · ReBirth · ' : 'Полный MIDI · ') + song.title + ' · ' +
-        (microseconds / 1e6).toFixed(0) + ' / ' + (song.duration / 1e6).toFixed(0) + ' с';
-      $('progress').firstElementChild.style.width = Math.min(100, 100 * microseconds / song.duration) + '%';
+      if (midiRun.sampler) {
+        const p = midiRun.sampler;
+        const total = song.duration + (song.offset || 0);
+        const elapsed = Math.max(0, microseconds - BANK_AHEAD_US);
+        const time = Math.min(total, elapsed + (song.offset || 0));
+        const fromBeat = time - song.timeAt(p.bank.pickup);
+        const bar = Math.min(p.bank.bars, Math.max(1, 1 + Math.floor(fromBeat / (4 * song.tempos[0].us))));
+        const part = p.bank.sections.filter(s => s[0] < bar).at(-1)?.[1] || '';
+        $('phase').textContent = 'MIDI Song · ' + InstrumentBank.stamp(time / 1e6) + ' / ' +
+          InstrumentBank.stamp(total / 1e6) + ' · такт ' + bar + ' · ' + part;
+        $('caption').textContent = song.title + ' · ' + part + ' · ' + song.bpm.toFixed(3) + ' BPM';
+        $('bank-info').textContent = 'M — выкл. · S — соло · ' +
+          (p.controls.mode === 'hit' ? 'ударов сэмплера ' + p.hits : 'сэмплер выключен');
+        $('progress').firstElementChild.style.width = (100 * time / total) + '%';
+        if (info.state === 0 && elapsed > 150000) {
+          if (microseconds < song.duration - 100000) endShow('Остановлено.');
+          else if (elapsed > song.duration + 25000) endShow('Песня сыграна.');
+        }
+      } else {
+        if (firmware && microseconds > 150000 && info.state === 0) { endShow('MIDI Song остановлена.'); return; }
+        $('phase').textContent = (firmware ? 'MIDI Song · ReBirth · ' : 'Полный MIDI · ') + song.title + ' · ' +
+          (microseconds / 1e6).toFixed(0) + ' / ' + (song.duration / 1e6).toFixed(0) + ' с';
+        $('progress').firstElementChild.style.width = Math.min(100, 100 * microseconds / song.duration) + '%';
+      }
     }
     else if (phase === 'prep') {
       $('phase').textContent = 'Подготовка: артист набирает клипы на остановленном приборе (' +
@@ -2274,7 +2421,7 @@
 
     const play = $('show-start');
     const enablePlay = () => {
-      play.textContent = '▶ Сыграть гоа-сет';
+      play.textContent = selectedMidiSong()?.bank ? '▶ Сыграть' : '▶ Сыграть гоа-сет';
       play.disabled = false;
     };
     play.addEventListener('click', startShow);
@@ -2282,7 +2429,7 @@
     if (requestedSong && !Artist.SONGS.some(song => song.id === requestedSong)) {
       play.textContent = 'Загрузка MIDI…';
       libraryReady.then(() => {
-        if (selectedMidiSong()?.id !== requestedSong) {
+        if (!isRequested(selectedMidiSong())) {
           const status = $('midi-import-status');
           $('midi-library').open = true;
           importStatus('Песня по ссылке недоступна. ' + status.textContent);
@@ -2291,7 +2438,7 @@
       });
     } else enablePlay();
     $('show-stop').addEventListener('click', () => {
-      endShow('Артист остановлен.');
+      endShow(midiRun?.sampler || loadingBank ? 'Остановлено.' : 'Артист остановлен.');
       // The button also takes the artist's finger to PLAY, so the music stops.
       if (device.inspect().state === 1) {
         device.play(true);

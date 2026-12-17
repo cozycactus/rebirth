@@ -297,6 +297,43 @@ both merged, as a `parts.json` to put in the library; **Сбросить зву�
 once, a level goes back to the automatic one at the next start. The clips on
 the pads take the same sounds.
 
+## ReBirth Studio
+
+Select **Electronic Pulsation** by Electric Universe under **Виртуальные инструменты**.
+The page also accepts [a direct link](https://cozycactus.github.io/rebirth/?song=electronic-pulsation)
+or [the same score with a synthesized kick](https://cozycactus.github.io/rebirth/?song=electronic-pulsation&kick=909).
+The Studio arrangement contains a MIDI transcription, synth settings, 20 start
+positions and one isolated 215 ms kick. **Начать с** selects a
+section while stopped. Press **Сыграть**. Toggle between **Синтез + бочка**
+(single kick) and **Только синтез** (909 kick) at any time. Use M/S to mute
+or solo a group. Its trim applies to the native and extra voices before
+the mixer fader and effect sends. Normal MIDI imports keep their own routing.
+
+The firmware plays one MIDI Song in both modes. On the simulated DIN output,
+channel 3 drives the SH-101 bass and additive oscillator, 4 and 5 drive the
+303s and swept resonances, 6 doubles the SH-101 lead in stereo, 7 adds
+a second arpeggio voice, 8 and 9 play FX and pad, and 10 plays drums.
+CC 74 and 71 automate the instrument panels (switchable). On channel 5,
+CC 1 controls drive and echo feedback, CC 2 sets the filter sweep target,
+and CC 70 selects a short or long gate. CC 7 on channel 9 adjusts pad level.
+
+The extra voices synthesize individual notes with tempo-based envelopes.
+The lead and arpeggio have a 213 ms echo with a 25.5 ms stereo offset.
+The second 303 has a separate 329 ms echo. The drum voices synthesize
+their own stereo reflections. These effects are part of each voice, ahead
+of the mixer pan and sends. A UF2 carries only MIDI and needs external instruments.
+
+The public catalog is `web/studio.json`. On loopback, an optional
+`web/local-songs/sampler.json` overrides the catalog for local development.
+Both contain an array of patches.
+Each has `title`, `artist`, `midi` (base64 constant-tempo SMF), `patch` (Rig
+knob values), `pickup` (ticks before the first bar), `bars`, `sections`
+(pairs of zero-based 4/4 bar index and label, starting at zero), and `kick`
+(one mono S16LE 44.1 kHz drum hit in base64, 250 ms maximum). Only channel
+10 key 36 can trigger this hit. The player does not accept audio blocks,
+loops or stems. Files under `local-songs/` are ignored by Git and excluded from the site
+package. Run `node sim/test/sampler_check.js` without any local music.
+
 ## SH-101
 
 BASS (MIDI channel 3), LEAD (channel 6), ARP (channel 7), FX (channel 8) and

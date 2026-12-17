@@ -790,6 +790,7 @@
       this.params = knobDefs();
       this.knobs = new Map();
       this.stripInputs = new Map();
+      this.stripTrims = new Map();
       for (const d of this.params) this.knobs.set(d.id, { desc: d, line: new Line(d.value), binds: [], watchers: [] });
       this.lampT = new Float64Array(8 * LAMPS).fill(-1e9);
       this.lampV = new Float64Array(8 * LAMPS);
@@ -905,17 +906,30 @@
     // pan and sends from the knobs `<id>.pan`, `<id>.delay`, `<id>.reverb`
     // (`sends: false` for none; `revK`, `delayK` scale a send, 0 for none).
     // One without an id is fixed: `rev` and `delay` are send gains.
+    // A local song can mute or solo both the native instrument and its
+    // extra oscillators without changing any knob automation. Drums have
+    // two separate buses (dry and ambience) under the same strip name.
+    setStripTrim(id, value) {
+      for (const node of this.stripTrims.get(id) || []) {
+        node.gain.setTargetAtTime(value, this.ctx.currentTime, .006);
+      }
+    }
+
     strip(src, o) {
       const lvl = this.gain(o.k);
       if (o.level) this.bind(o.level, lvl.gain, (x) => o.k * x * x);
-      src.connect(lvl);
       if (!o.id) {
+        src.connect(lvl);
         lvl.connect(this.mix);
         if (o.delay) chain(lvl, this.gain(o.delay), this.delayIn);
         if (o.rev) chain(lvl, this.gain(o.rev), this.reverbIn);
         return;
       }
-      this.stripInputs.set(o.id, lvl);
+      const trim = this.gain(1);
+      chain(src, trim, lvl);
+      if (!this.stripTrims.has(o.id)) this.stripTrims.set(o.id, []);
+      this.stripTrims.get(o.id).push(trim);
+      this.stripInputs.set(o.id, trim);
       // A mono source panned to the centre comes out 3 dB down on each side.
       // A strip that had no panner before gets that back, so the mix stays
       // where it was calibrated; one that had (`panned`) was set with it.
@@ -1036,7 +1050,9 @@
         const a = Math.abs(x);
         return a <= 0.85 ? x : Math.sign(x) * (0.85 + 0.13 * Math.tanh((a - 0.85) / 0.13));
       });
-      chain(this.mix, satIn, sat, comp, vol, clip, ctx.destination);
+      // Fade scheduled voices together when stopping the local MIDI player.
+      this.synthOutput = this.gain(1);
+      chain(this.mix, satIn, sat, comp, vol, clip, this.synthOutput, ctx.destination);
       // One analyser per channel: an analyser reads its input mixed down to mono,
       // which would halve a peak that is on one side only.
       const split = ctx.createChannelSplitter(2);

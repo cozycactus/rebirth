@@ -311,6 +311,34 @@
   .klamp.on { color: #111; background: var(--accent); border-color: var(--accent); }
   #kbd-nofw { color: var(--warn); }
   kbd { background: #2b2e39; border: 1px solid #3b3f4d; border-radius: 4px; padding: 0 4px; font: inherit; font-size: 11px; }
+  /* Studio song, instrument levels and kick selection. */
+  #bank-panel[hidden], #bank-panel [hidden], #bank-automation[hidden] { display:none }
+  #bank-artist { color:var(--rig); font-size:11px; text-transform:uppercase; font-weight:700; letter-spacing:.16em }
+  #bank-name { font-size:clamp(22px,2.4vw,30px); letter-spacing:-.03em; text-transform:none; color:var(--text); margin:0 }
+  #bank-panel { margin-bottom:12px }
+  .bank-modes { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:5px; margin:12px 0 }
+  .bank-modes .btn { padding:7px 3px }
+  #bank-panel .btn[aria-pressed=true] { background:#f0a560; border-color:#f0a560; color:#17191e; font-weight:600 }
+  #bank-strips { display:grid; gap:5px }
+  .bank-row { display:grid; grid-template-columns:88px minmax(35px,1fr) 37px 29px 29px; gap:6px; align-items:center; font-size:13px }
+  .bank-row span, #bank-info { color:#b1b9ca; font-size:12px; font-variant-numeric:tabular-nums }
+  .bank-row input { width:100%; margin:0; accent-color:var(--rig) }
+  .bank-row .btn { padding:3px 0; border-radius:5px; font-size:12px }
+  .bank-select { margin:12px 0 5px; font-size:13px }
+  .bank-select select { flex:1 }
+  .card.has-bank #log:empty, .card.has-bank .artist-heading,
+  .card.has-bank .parts-only { display:none }
+  .card.has-bank #log { height:auto; max-height:70px }
+  .card.has-bank #phase { color:var(--accent); font-variant-numeric:tabular-nums; margin-top:6px }
+  .card.has-bank summary { cursor:pointer; font-size:13px; color:#afb7c8 }
+  #bank-automation { font-size:13px; margin-top:7px; display:block }
+  @media (max-width:900px) {
+    .layout:has(.has-bank) { display:flex; flex-direction:column; gap:10px; padding:10px }
+    .layout:has(.has-bank) .side { display:contents }
+    .layout:has(.has-bank) .stage { max-width:540px; width:100%; margin:auto }
+    .layout:has(.has-bank) .side > .card { width:100%; min-width:0 }
+    .side > .has-bank { order:-1 }
+  }
 </style>
 </head>
 <body>
@@ -340,7 +368,20 @@
     </div>
 
     <div class="card">
-      <h2>Гоа-артист</h2>
+      <h2 class="artist-heading">Гоа-артист</h2>
+      <section id="bank-panel" hidden>
+        <div id="bank-artist"></div>
+        <h2 id="bank-name"></h2>
+        <div id="bank-time" class="sub"></div>
+        <div class="bank-modes" role="group" aria-label="Звук бочки">
+          <button class="btn" type="button" data-listen="hit">Синтез + бочка</button>
+          <button class="btn" type="button" data-listen="synth">Только синтез</button>
+        </div>
+        <div id="bank-synth" class="sub" style="margin-bottom:12px"></div>
+        <div class="row bank-select"><label for="bank-section">Начать с</label><select id="bank-section"></select></div>
+        <div id="bank-strips"></div>
+        <div id="bank-info" class="sub" role="status"></div>
+      </section>
       <div class="row">
         <button class="btn primary" id="show-start" disabled
           data-tip="Запускает выбранную песню со звуком. Для встроенного сета артист сначала набирает клипы.">Загрузка…</button>
@@ -352,7 +393,7 @@
       <div class="row" style="margin-top:8px">
         <label for="show-song">Песня:</label>
         <select id="show-song"
-          data-tip="Выберите встроенный сет или импортированную MIDI-песню."></select>
+          data-tip="Выберите встроенный сет, виртуальные инструменты или импортированную MIDI-песню."></select>
       </div>
       <div class="row" style="margin-top:8px">
         <label for="show-form">Аранжировка:</label>
@@ -376,6 +417,7 @@
           <option value="pads">то же и ноты с пэдов (без клавиатуры)</option>
         </select>
       </div>
+      <label id="bank-automation" hidden><input type="checkbox" checked id="bank-cc"> Автоматизация фильтров · CC 71 / 74</label>
       <div id="progress"><i></i></div>
       <details id="midi-library">
         <summary>Импорт MIDI и пресетов TAL</summary>
@@ -403,13 +445,13 @@
             </label>
             <button class="btn" id="midi-song-export" type="button">Скачать MIDI Song UF2</button>
           </div>
-          <div class="row">
+          <div class="row parts-only">
             <label title="Только для полной аранжировки; такты по четыре доли">Начать с такта (полная аранжировка) <input type="number" id="midi-song-from" min="1" value="1" style="width:5em"></label>
             <button class="btn" id="part-sounds-export" type="button">Скачать звуки партий (parts.json)</button>
             <button class="btn" id="part-sounds-reset" type="button">Сбросить звуки этой песни</button>
             <span class="sub" id="part-sounds-status" role="status"></span>
           </div>
-          <div class="sub">Звук партии: в «Полной MIDI-аранжировке» откройте панель SH-101 её роли (BASS, LEAD, ARP, FX, PAD), выберите партию в «MIDI-партия» и крутите ручки и уровень; «соло» оставляет её одну. Настройки сохраняются в этом браузере сами, клипы на падах берут их же.</div>
+          <div class="sub parts-only">Звук партии: в «Полной MIDI-аранжировке» откройте панель SH-101 её роли (BASS, LEAD, ARP, FX, PAD), выберите партию в «MIDI-партия» и крутите ручки и уровень; «соло» оставляет её одну. Настройки сохраняются в этом браузере сами, клипы на падах берут их же.</div>
           <details>
             <summary>Дорожки и аппаратная маршрутизация</summary>
             <div class="sub">Исходные MIDI-каналы можно переназначить. Для CV/Gate выберите одну монофоническую партию на пару, при необходимости задайте перенос в диапазон нот 24–48.</div>
@@ -587,6 +629,7 @@
 <script src="sh101_cpu.js"></script>
 <script src="sh101_rom.js"></script>
 <script src="rig.js"></script>
+<script src="sampler.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
