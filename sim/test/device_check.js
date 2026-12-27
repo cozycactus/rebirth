@@ -34,6 +34,7 @@ RebirthCore().then(core => {
   const store = core.HEAPU8.subarray(core._sim_flash_store(), core._sim_flash_store() + 16);
   const magic = (store[0] | store[1] << 8 | store[2] << 16 | store[3] << 24) >>> 0;
   check(magic === 0x52425448, 'flash header magic is ' + magic.toString(16));
+  check(store[4] === 9, 'save version ' + store[4]);
   console.log('flash: header magic ' + magic.toString(16) + ', version ' + store[4]);
 
   // ─── Slide: the next Note On leaves before the old Note Off ───

@@ -18,14 +18,15 @@
   const MELODIC_CHANNELS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14];
   const ACTIVE = 1, TIE = 8;
 
-  // The save (src/flash_storage.c) as the simulator's wasm32 build lays out
-  // pattern_t, song_t and kit_config_t (4-byte enums): version 8 with 384 song
-  // rows of 68 bytes, or version 7 with 256 rows of 65, for an older core. A
-  // row is its 64 locations and then the repeats, at byte 64 in both; the rest
-  // of a row is 0. sim/test/midi_clips_check.js checks this against a save the
-  // build writes. The RP2040 build packs enums into a byte (track_config_t 7
-  // bytes, pattern_t 4108, song_t 26124), so this image is for the simulator
-  // only: an image for the board needs that layout. PAGE is the flash page.
+  // A save of an earlier format, which LOAD still takes (src/flash_storage.c,
+  // pattern_v7_t, song_v8_t and song_v7_t), as the simulator's wasm32 build lays
+  // it out (4-byte enums): version 8 with 384 song rows of 68 bytes, or version 7
+  // with 256 rows of 65, for an older core. A row is its 64 locations and then the
+  // repeats, at byte 64 in both; the rest of a row is 0. The firmware itself saves
+  // version 9. sim/test/midi_clips_check.js checks that LOAD takes these. The
+  // RP2040 build packs enums into a byte (a location is 4108 bytes, a version 8
+  // song 26124), so this image is for the simulator only: an image for the board
+  // needs that layout. PAGE is the flash page.
   const PAGE = 256, PATTERN_BYTES = 4684, KIT_BYTES = 15;
   const PAT_OFFSET = PAGE, SONG_OFFSET = PAT_OFFSET + Math.ceil(PATTERN_BYTES * LOCATIONS / PAGE) * PAGE;
   const STORE_BYTES = 192 * 1024;

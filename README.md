@@ -340,8 +340,12 @@ buttons edit it.
 - Step editor: encoder 1 short toggles accent, long toggles slide; encoder 2
   long toggles tie. Accent can combine with either connection type.
 
-Projects use format 8 and a CRC32. A format 7 project (a song of up to 256
-rows) still loads, as `LOADED OK`; the next save writes it as format 8. Loading
+Projects use format 9 and a CRC32. After updating from a firmware that saved format
+8 or 7, LOAD the project before the first SAVE: it loads as `LOADED OK`, and the
+save that follows replaces it with a format 9 one. An older firmware does not read
+format 9: it finds no 64-track project and falls back on the eight-track one. A
+project holds up to 2,048 bars of 16 steps with something in them; a step, a copy
+or a LOAD that needs more shows `POOL FULL` and changes nothing. Loading
 an eight-track project (versions 4–6) restores T1–T8 and starts the higher
 tracks empty. Version 6 preserves
 its kit lanes and settings. The 64-track project occupies one flash slot,
@@ -497,7 +501,7 @@ test/
 - [x] Jitter measurement — GPIO probe + on-device ISR timing stats
 - [x] USB MIDI removed by design
 - [x] Kit track: 909 over DIN MIDI, 12 lanes, velocity levels, flams (bench items
-      in [HARDWARE_STATUS.md](HARDWARE_STATUS.md)), save format v7 (now v8, a 384-row song chain)
+      in [HARDWARE_STATUS.md](HARDWARE_STATUS.md)), save format v7 (now v9, only the bars in use)
 - [x] Note entry from a MIDI keyboard: step + key, pass-through otherwise (host
       tests only; the input circuit is a bench item in [HARDWARE_STATUS.md](HARDWARE_STATUS.md))
 - [x] External MIDI clock: INT / EXT / AUTO, Start, Stop, Continue, SPP (host

@@ -1,7 +1,7 @@
 'use strict';
 
 // The Twisted MIDI songs laid out as the device's clips (sim/web/midi_clips.js):
-// the save image is the one the firmware writes, LOAD takes every song, the
+// LOAD takes every song's image (format 8 or 7) and SAVE writes it as format 9, the
 // artist's moves load and start one, and the device then plays every note
 // start of the laid-out song at its step on its channel.
 
@@ -33,7 +33,7 @@ const store = core => core.HEAPU8.slice(core._sim_flash_store(), core._sim_flash
   const advance = us => device.runUntil(device.now() + us);
   const tap = (key, held = 80000) => { key(true); advance(held); key(false); advance(90000); };
   const selector = () => tap(down => device.encoderSwitch(1, down), 700000);
-  // The chain length and save layout this core has (384 rows, version 8).
+  // The chain length and save layout this core has (384 rows, loaded from version 8).
   assert.equal(device.songEntries(), 384, 'the core reports its chain length');
   // Device's fallback only (no older wasm core is run here): a core without
   // the export is taken for 256 rows.
@@ -44,25 +44,35 @@ const store = core => core.HEAPU8.slice(core._sim_flash_store(), core._sim_flash
   assert.equal(MidiClips.plan(songs[0]).rows, 384, 'plan() lays out for 384 rows unless told');
   const L = MidiClips.layoutFor(device.songEntries());
 
-  // 1. The layout: a save the firmware writes itself reads back with these
-  //    offsets, and its checksum is the one computed over them.
+  // 1. The firmware's own save is version 9 (ARCHITECTURE.md, "Storage"): the header,
+  //    the CRC over its payload, and the fixed part's places.
+  const V9 = { LOCATIONS: 256, CLIPS: 14912, SONG: 42560, SONG_END: 58304, BARS: 59276 };
+  const readV9 = saved => {
+    const view = new DataView(saved.buffer, saved.byteOffset), end = 256 + view.getUint32(12, true);
+    assert.equal(view.getUint32(0, true), 0x52425448, 'the firmware saved');
+    assert.equal(saved[4], 9, 'as version 9');
+    assert.equal(~crc32(0xffffffff, saved.subarray(256, end)) >>> 0, view.getUint32(8, true), 'its CRC');
+    assert.equal(end, V9.BARS + 64 * (view.getUint16(16, true) + view.getUint16(18, true)), 'its length');
+    const rows = [];
+    for (let r = 0; r < view.getUint16(V9.SONG_END, true); r++) {
+      const row = saved.subarray(V9.SONG + r * 41, V9.SONG + r * 41 + 41);
+      const bit = n => row[n >> 3] >> (n & 7) & 1;
+      rows.push({ repeats: row[40], locations: Array.from({ length: 64 }, (_, t) =>
+        [0, 1, 2, 3, 4].reduce((sum, b) => sum | bit(t * 5 + b) << b, 0)) });
+    }
+    return { bars: view.getUint16(16, true), endMode: saved[V9.SONG_END + 2], rows };
+  };
   advance(250000);
   selector();
   tap(down => device.step(8, down));          // SAVE
-  const saved = store(core), view = new DataView(saved.buffer);
-  assert.equal(view.getUint32(0, true), 0x52425448, 'the firmware saved');
-  assert.equal(saved[4], L.VERSION, 'version ' + L.VERSION);
-  const PAT_BYTES = L.PATTERN_BYTES * 32;
-  let crc = crc32(0xffffffff, saved.subarray(L.PAT_OFFSET, L.PAT_OFFSET + PAT_BYTES));
-  crc = crc32(crc, saved.subarray(L.SONG_OFFSET, L.SONG_OFFSET + L.SONG_BYTES));
-  crc = ~crc32(crc, saved.subarray(L.KIT_OFFSET, L.KIT_OFFSET + 15 * 64)) >>> 0;
-  assert.equal(crc, view.getUint32(8, true), 'pattern, song and kit records where midi_clips.js puts them');
+  const saved = store(core);
+  assert.deepEqual(readV9(saved), { bars: 1, endMode: 0, rows: [] }, 'the project at power-up: one demo clip');
   for (let t = 0; t < 64; t++) {
-    const at = L.PAT_OFFSET + 3072 + t * 16;
-    assert.equal(saved[at + 4], device.trackConfig(t).channel, 'track ' + (t + 1) + ' channel at its offset');
-    assert.equal(saved[at + 13], device.trackConfig(t).gate, 'track ' + (t + 1) + ' gate at its offset');
+    const at = V9.LOCATIONS + t * 7;
+    assert.equal(saved[at + 1], device.trackConfig(t).channel, 'track ' + (t + 1) + ' channel at its offset');
+    assert.equal(saved[at + 5], device.trackConfig(t).gate, 'track ' + (t + 1) + ' gate at its offset');
+    assert.equal(saved[V9.CLIPS + t * 13], 16, 'track ' + (t + 1) + ' clip length at its offset');
   }
-  assert.equal(saved[L.PAT_OFFSET + 4096], 16, 'pattern length at its offset');
 
   // The plans: the tempo kept longest, the bars to the end of the file, and
   // an image whose patterns and song record sit where the firmware's do.
@@ -79,7 +89,7 @@ const store = core => core.HEAPU8.slice(core._sim_flash_store(), core._sim_flash
     const image = MidiClips.store(plans[0]), iv = new DataView(image.buffer);
     for (let loc = 0; loc < 32; loc++) {
       const at = L.PAT_OFFSET + loc * L.PATTERN_BYTES;
-      assert.equal(image[at + 4161], saved[L.PAT_OFFSET + 4161], 'swing as the firmware saves it (50, straight)');
+      assert.equal(image[at + 4161], saved[V9.LOCATIONS + 448], 'swing as the firmware saves it (50, straight)');
       assert.equal(image[at + 4096], 16, 'pattern length');
     }
     assert.equal(iv.getUint16(L.SONG_OFFSET + L.TRAILER, true), plans[0].entries.length, 'song length');
@@ -115,13 +125,27 @@ const store = core => core.HEAPU8.slice(core._sim_flash_store(), core._sim_flash
     assert.equal(device.inspect().fatal, null);
     assert.equal(device.inspect().songLength, plan.entries.length, plan.title + ': LOAD gave the whole chain');
     if (i === 4) {
-      // SAVE after the load writes the chain back as the image had it.
-      const image = MidiClips.store(plan);
+      // SAVE after the load writes the chain back, as version 9; loaded from that
+      // after a power cycle, the clips are the same.
+      const steps = () => plan.tracks.map((track, t) => track.clips.map((clip, location) =>
+        clip.map((cell, step) => JSON.stringify(device.stepData(location, t, step)))));
+      const loaded = steps();
       tap(down => device.step(8, down));      // SAVE
-      const back = store(core);
-      assert.equal(back[4], L.VERSION, plan.title + ': saved again as version ' + L.VERSION);
-      assert.deepEqual(back.subarray(L.SONG_OFFSET, L.SONG_OFFSET + L.SONG_BYTES),
-        image.subarray(L.SONG_OFFSET, L.SONG_OFFSET + L.SONG_BYTES), plan.title + ': SAVE writes the loaded chain');
+      const back = store(core), save = readV9(back);
+      const image = MidiClips.store(plan);
+      assert.equal(save.rows.length, plan.entries.length, plan.title + ': SAVE writes the whole chain');
+      assert.equal(save.endMode, 1, plan.title + ': and its end');
+      save.rows.forEach((row, r) => {
+        const at = L.SONG_OFFSET + r * L.ROW_BYTES;
+        assert.deepEqual([...row.locations, row.repeats], [...image.subarray(at, at + 65)], plan.title + ': chain row ' + (r + 1));
+      });
+      device.boot(false);
+      advance(250000);
+      device.writeStore(back);
+      selector();
+      tap(down => device.step(9, down));      // LOAD
+      assert.equal(device.inspect().songLength, plan.entries.length, plan.title + ': the saved chain loads');
+      assert.deepEqual(steps(), loaded, plan.title + ': the saved clips load');
     }
     console.log('LOAD ' + songs[i].title + ': ' + plan.tracks.length + ' tracks, ' + Math.min(plan.rows, plan.entries.length) +
       ' chain rows' + (plan.lost.entries ? ' (' + plan.entries.length + ' needed: plays ' + plan.played + ' of ' + plan.bars + ' bars)' : ''));
@@ -130,8 +154,7 @@ const store = core => core.HEAPU8.slice(core._sim_flash_store(), core._sim_flash
   // 3. The artist loads and starts songs; every note start of the bars it
   //    plays sounds on time, as the plan has it and as the MIDI file has it:
   //    Contains LSD, then Sham whole, then Sham as a 256-row core lays it out,
-  //    cut short, as a version 7 image that this core loads through its
-  //    fallback.
+  //    cut short, as a version 7 image, which this core loads too.
   const sham256 = MidiClips.plan(songs[4], { rows: 256 });
   assert.ok(sham256.lost.entries > 0 && sham256.played === 262, sham256.title + ': 256 rows play 262 bars');
   assert.equal(MidiClips.store(sham256)[4], 7, 'a 256-row plan is a version 7 image');
