@@ -271,6 +271,18 @@ input circuit is the MIDI keyboard's (above).
   MUTE key while pressing another on the real matrix (both reported, the held
   key's release after the other's press).
 
+- `NOT VERIFIED` Swing timing on the board (host tests and the simulator only so far):
+  - gate edges (GPIO 14-17) and Note Ons of the late steps against the MIDI
+    Clock on the DIN output at 50, 58, 67 and 75 %, at 20, 120 and 300 BPM: the
+    delay is a whole number of pulses, the even steps and the Clock do not move;
+  - GPIO 7: the longest timer interrupt and the period error with 64 tracks and
+    two flammed kits at 75 %, against the same pattern at 50 %;
+  - with an external Clock from a DAW and from a hardware master: the jitter of
+    the late steps at 63 % (six pulses, between Clocks) and 67 % (eight, on a
+    Clock), and an early Clock that brings a swung step and a grid step close;
+  - turning VALUE with step 16 held while playing: no late pulse while the 64
+    rows are refreshed.
+
 ## Known Follow-Ups
 
 - Song list edits (`song_insert*()`, `song_remove()`, `song_move()`) near the
@@ -281,5 +293,4 @@ input circuit is the MIDI keyboard's (above).
 ## Not Implemented Yet
 
 - Forwarding a received Song Position Pointer, and honouring one while playing.
-- Swing timing in playback. Pattern data stores the swing value, but the sequencer still runs straight timing.
 - Preservation of the previous save across power loss (storage is a single region).

@@ -101,8 +101,10 @@ Evaluated per physical port when a step is built in the timer ISR (phase 1 of
   exact rows a master a fraction of a percent fast, or jitter in the estimate
   (34 us short at 120 BPM), drops the last note; the exact rows are promised on
   the internal clock **(call)**. Not `shown_x16`: it trails a change under 4 %
-  over about 16 Clocks. Playback is straight today (swing is stored, not
-  played); if swing is ever played, D must follow each step's length **(call)**.
+  over about 16 Clocks. A pattern's swing now makes steps of 24 + d and 24 - d
+  pulses (d up to 12) and delays only the tracks that play it, so D must follow
+  the time to the port's next step, not a fixed 24 pulses **(call)**; this
+  section and the model still assume straight steps.
 - **Catch-up (call).** In a catch-up burst (`ext_catchup_us()`) steps come up to
   four times as fast as D assumes. The guard holds the queue, lower tracks keep
   priority, and a port loaded near the table skips notes until the burst ends.

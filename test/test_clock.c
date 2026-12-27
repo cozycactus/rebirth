@@ -337,6 +337,58 @@ static void test_steps_start_on_their_clock(void) {
     }
 }
 
+// 66 %: eight pulses, two Clocks, after the step's Clock; 63 % falls between Clocks
+// (six pulses) and is placed by the measured interval.
+static void test_swung_steps_follow_the_clock(void) {
+    static const uint8_t swings[][2] = {{66, 8}, {63, 6}};
+    for (unsigned w = 0; w < 2; w++) {
+        reset(CLOCK_SOURCE_EXT);
+        g_seq.patterns[0].swing = swings[w][0];
+        every_step();
+        uint32_t t = now() + 1000;
+        clocks(t, T145, 10);
+        t += 10 * T145;
+        wire(t, MIDI_START);
+        uint32_t first = t + T145;
+        clocks(first, T145, 6 * 16);
+        run_until(first + 6 * 16 * T145 - 10);
+        CHECK(count_byte(MIDI_CLOCK) == 6 * 16);
+        for (uint8_t s = 0; s < STEPS_PER_PATTERN; s++) CHECK(note_ons(0, (uint8_t)(40 + s)) == 1);
+        // One more bar, looking just before and after each step.
+        uint32_t bar = first + 6 * 16 * T145;
+        for (unsigned c = 0; c < 6 * 16; c++) {
+            wire(bar + c * T145, MIDI_CLOCK);
+            uint8_t s = (uint8_t)(c / 6);
+            uint32_t late = s % 2 ? swings[w][1] * T145 / 4u : 0;
+            uint32_t due = bar + s * 6u * T145 + late;
+            for (unsigned q = 0; q < 4; q++) {
+                run_until(bar + c * T145 + q * (T145 / 4u) + 20);
+                CHECK(note_ons(0, (uint8_t)(40 + s)) == 1u + (now() >= due));
+            }
+        }
+    }
+}
+
+// SPP moves the position: a late step cut by the Stop does not play after it.
+static void test_spp_forgets_a_late_step(void) {
+    reset(CLOCK_SOURCE_EXT);
+    g_seq.patterns[0].swing = 75;
+    every_step();
+    uint32_t t = now() + 1000;
+    wire(t, MIDI_START);
+    clocks(t + T145, T145, 8);
+    run_until(t + 9 * T145 - 10);
+    CHECK(note_ons(0, 41) == 0);
+    t += 9 * T145;
+    wire(t, MIDI_STOP);
+    const uint8_t spp[] = {0xF2, 4, 0};
+    for (unsigned i = 0; i < 3; i++) wire(t + 320 * (i + 1), spp[i]);
+    wire(t + 2000, MIDI_CONTINUE);
+    clocks(t + 2000 + T145, T145, 6);
+    run_until(t + 2000 + 6 * T145);
+    CHECK(note_ons(0, 44) == 1 && note_ons(0, 41) == 0);
+}
+
 static void test_early_and_late_clocks_lose_and_double_nothing(void) {
     reset(CLOCK_SOURCE_EXT);
     every_step();
@@ -1036,6 +1088,8 @@ int main(void) {
     RUN(test_start_then_clock_one_byte_later_plays_one_step);
     RUN(test_four_pulses_per_clock_at_20_145_300_bpm);
     RUN(test_steps_start_on_their_clock);
+    RUN(test_swung_steps_follow_the_clock);
+    RUN(test_spp_forgets_a_late_step);
     RUN(test_early_and_late_clocks_lose_and_double_nothing);
     RUN(test_a_burst_is_caught_up_not_played_at_once);
     RUN(test_the_backlog_is_capped);

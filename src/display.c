@@ -698,6 +698,7 @@ void display_draw_kit_step_edit(uint8_t track, uint8_t step, uint32_t word, uint
 
 void display_draw_pattern_select(uint8_t pattern,
                                   uint8_t length,
+                                  uint8_t swing_pct,
                                   uint8_t queued_pat,
                                   uint8_t mutes) {
     // Title
@@ -710,6 +711,10 @@ void display_draw_pattern_select(uint8_t pattern,
     char big[12];
     snprintf(big, sizeof(big), ">> %s <<", label);
     ssd1309_draw_string(12, 16, big, true);
+    // The pattern's swing (step 16 held + VALUE), right of its name.
+    char swing[12];
+    snprintf(swing, sizeof(swing), "SW %u%%", (unsigned)swing_pct);
+    ssd1309_draw_string(OLED_WIDTH - FONT_CHAR_W * (uint8_t)strlen(swing), 16, swing, false);
 
     // Queue info
     if (queued_pat != NO_QUEUED_PATTERN) {

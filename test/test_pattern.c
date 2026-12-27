@@ -92,6 +92,28 @@ TEST(test_pattern_init_tracks) {
     }
 }
 
+TEST(test_swing_pulses) {
+    pattern_t p;
+    pattern_init(&p, 0);
+    ASSERT_EQ(pattern_swing_pulses(&p), 0);
+    p.swing = 0;
+    ASSERT_EQ(pattern_swing_pulses(&p), 0);
+    p.swing = 66;
+    ASSERT_EQ(pattern_swing_pulses(&p), 8);
+    p.swing = 99;
+    ASSERT_EQ(pattern_swing_pulses(&p), SWING_MAX_PULSES);
+    /* Every pulse has a percentage of its own that reads back as that pulse */
+    for (int pulses = 0; pulses <= SWING_MAX_PULSES; pulses++) {
+        pattern_set_swing_pulses(&p, pulses);
+        ASSERT_EQ(pattern_swing_pulses(&p), pulses);
+    }
+    ASSERT_EQ(p.swing, 75);
+    pattern_set_swing_pulses(&p, 100);
+    ASSERT_EQ(p.swing, 75);
+    pattern_set_swing_pulses(&p, -5);
+    ASSERT_EQ(p.swing, 50);
+}
+
 TEST(test_pattern_init_steps_zeroed) {
     pattern_t p;
     /* Fill with garbage first */
@@ -493,6 +515,7 @@ int main(void) {
     RUN(test_pattern_clear_track);
     RUN(test_pattern_shift_track_right_wraps_16_steps);
     RUN(test_pattern_shift_track_left_wraps_16_steps);
+    RUN(test_swing_pulses);
     RUN(test_pattern_copy_track_copies_effective_length);
     RUN(test_pattern_copy_track_leaves_everything_else);
     RUN(test_pattern_copy_track_invalid_changes_nothing);
