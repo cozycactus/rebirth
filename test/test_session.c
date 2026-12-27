@@ -23,7 +23,7 @@ static void reset(void) {
     g_seq.spinlock_ready = true;
     fake_hardware_reset();
     midi_init();
-    for (uint8_t p = 0; p < MAX_PATTERNS; p++) pattern_init(&g_seq.patterns[p], p);
+    patterns_init();
     for (uint8_t track = 0; track < NUM_TRACKS; track++) {
         g_seq.transport.queued_pattern[track] = NO_QUEUED_PATTERN;
     }
@@ -202,7 +202,7 @@ static void test_walk_stops_across_kit(void) {
 }
 
 static void make_kit(uint8_t track) {
-    track_config_t config = g_seq.patterns[0].tracks[track];
+    track_config_t config = g_seq.store.locations[0].tracks[track];
     config.type = TRACK_TYPE_KIT;
     CHECK(seq_set_track_config(track, &config));
 }
@@ -231,7 +231,7 @@ static void test_pad_on_kit_uses_remembered_lane(void) {
 
 static void test_lane_walk_keeps_location(void) {
     reset();
-    g_seq.patterns[5].tracks[1].type = TRACK_TYPE_KIT;  // a kit in location 5 only
+    g_seq.store.locations[5].tracks[1].type = TRACK_TYPE_KIT;  // a kit in location 5 only
     transport_set_mode(PLAY_MODE_SONG);
     CHECK(!session_pad(1, 5, true));                     // rejected: track 1 stays on 0
     CHECK(snap().current[1] == 0);
@@ -255,7 +255,7 @@ static void test_set_focus_moves_the_cell(void) {
 
 static void test_set_focus_on_kit_reads_remembered_lane(void) {
     reset();
-    g_seq.patterns[9].tracks[1].type = TRACK_TYPE_KIT;
+    g_seq.store.locations[9].tracks[1].type = TRACK_TYPE_KIT;
     session_set_kit_lane(1, LANE_RC);
     session_set_focus(1, 9);
     session_focus_t f = session_get_focus();

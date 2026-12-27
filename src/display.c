@@ -101,13 +101,14 @@ void display_draw_bpm(const char *prefix, float bpm) {
 #define CELL_W      7       // Cell width (+ 1px gap = 8px pitch)
 #define CELL_PITCH  8
 
-static void draw_step_grid(const pattern_t *p, uint8_t track,
+static void draw_step_grid(uint8_t location, uint8_t track,
                            uint16_t play_step, uint16_t selected_step) {
-    uint8_t length = pattern_get_track_length(p, track);
+    uint16_t length = pattern_get_track_length(location, track);
+    const step_t *steps = clip_bar_steps(&g_seq.store, location, track, 0);
 
     for (int s = 0; s < STEPS_PER_BAR; s++) {
         uint8_t x = s * CELL_PITCH;
-        const step_t *st = &p->steps[track][s];
+        const step_t *st = &steps[s];
         bool active = (st->flags & STEP_FLAG_ACTIVE) != 0;
         bool in_range = s < length;
 
@@ -145,7 +146,7 @@ static void draw_step_grid(const pattern_t *p, uint8_t track,
 
         // Current playback step: invert the cell
         if (s == play_step &&
-            p == seq_playing_pattern(track) &&
+            location == seq_playing_pattern(track) &&
             g_seq.transport.state == TRANSPORT_PLAYING) {
             for (uint8_t px = x; px < x + CELL_W; px++) {
                 for (uint8_t py = GRID_Y; py < GRID_Y + GRID_H; py++) {
@@ -390,19 +391,18 @@ static void roll_hline(int x0, int x1, int y) {
     for (int x = x0; x <= x1; x++) roll_set(x, y, true);
 }
 
-static bool roll_step_on(const pattern_t *p, uint8_t track, int s, uint8_t length) {
-    return s >= 0 && s < (int)length && (p->steps[track][s].flags & STEP_FLAG_ACTIVE);
+static bool roll_step_on(const step_t *steps, int s, uint8_t length) {
+    return s >= 0 && s < (int)length && (steps[s].flags & STEP_FLAG_ACTIVE);
 }
 
 // The lowest note of the window: a pure function of the clip and the held
 // step, so it needs no state between frames.
-static int roll_window_base(const pattern_t *p, uint8_t track, uint8_t length,
-                            uint16_t held_step) {
+static int roll_window_base(const step_t *steps, uint8_t length, uint16_t held_step) {
     int lo = 127, hi = 0;
     bool any = false;
     for (int s = 0; s < STEPS_PER_BAR; s++) {
-        if (!roll_step_on(p, track, s, length)) continue;
-        int note = p->steps[track][s].note;
+        if (!roll_step_on(steps, s, length)) continue;
+        int note = steps[s].note;
         if (note < lo) lo = note;
         if (note > hi) hi = note;
         any = true;
@@ -412,8 +412,8 @@ static int roll_window_base(const pattern_t *p, uint8_t track, uint8_t length,
     int span = hi - lo;
     int b = span <= ROLL_SEMITONES - 1 ? lo - (ROLL_SEMITONES - 1 - span) / 2 : lo;
     // A step being edited must never leave the window.
-    if (roll_step_on(p, track, held_step, length)) {
-        int h = p->steps[track][held_step].note;
+    if (roll_step_on(steps, held_step, length)) {
+        int h = steps[held_step].note;
         b = roll_clamp(b, h - (ROLL_SEMITONES - 1), h);
     }
     return roll_clamp(b, 0, ROLL_BASE_MAX);
@@ -426,11 +426,12 @@ static int roll_column(int note, int base) {
     return ROLL_X0 + 4 * (note - base);
 }
 
-static void draw_piano_roll(const pattern_t *p, uint8_t track, uint16_t play_step,
+static void draw_piano_roll(uint8_t location, uint8_t track, uint16_t play_step,
                             uint16_t held_step) {
-    uint8_t length = pattern_get_track_length(p, track);
-    if (length > STEPS_PER_BAR) length = STEPS_PER_BAR;
-    int base = roll_window_base(p, track, length, held_step);
+    uint16_t clip_length = pattern_get_track_length(location, track);
+    uint8_t length = clip_length < STEPS_PER_BAR ? (uint8_t)clip_length : STEPS_PER_BAR;
+    const step_t *steps = clip_bar_steps(&g_seq.store, location, track, 0);
+    int base = roll_window_base(steps, length, held_step);
     bool held = held_step < STEPS_PER_BAR;
 
     // Beat lines first, so that notes draw over them.
@@ -447,17 +448,17 @@ static void draw_piano_roll(const pattern_t *p, uint8_t track, uint16_t play_ste
             for (int x = ROLL_X0; x <= ROLL_X1; x += 2) roll_set(x, y + 1, true);
             continue;
         }
-        if (!roll_step_on(p, track, s, length)) continue;
+        if (!roll_step_on(steps, s, length)) continue;
 
-        const step_t *st = &p->steps[track][s];
+        const step_t *st = &steps[s];
         int x = roll_column(st->note, base);
         bool inside = st->note >= base && st->note < base + ROLL_SEMITONES;
         int width = !inside ? 1 : ((st->flags & STEP_FLAG_ACCENT) ? 4 : 3);
         for (int row = 0; row < 3; row++) roll_hline(x, x + width - 1, y + row);
 
         // Row y+3 belongs to the slide and the tie.
-        if ((st->flags & STEP_FLAG_SLIDE) && roll_step_on(p, track, s + 1, length)) {
-            uint8_t next = p->steps[track][s + 1].note;
+        if ((st->flags & STEP_FLAG_SLIDE) && roll_step_on(steps, s + 1, length)) {
+            uint8_t next = steps[s + 1].note;
             int xn = roll_column(next, base);
             bool next_inside = next >= base && next < base + ROLL_SEMITONES;
             int from = x < xn ? x : xn;
@@ -472,7 +473,7 @@ static void draw_piano_roll(const pattern_t *p, uint8_t track, uint16_t play_ste
 
     // The playing step: invert its four rows, under the old grid's condition.
     if (play_step < length &&
-        p == seq_playing_pattern(track) &&
+        location == seq_playing_pattern(track) &&
         g_seq.transport.state == TRANSPORT_PLAYING) {
         for (int y = play_step * ROLL_STEP_H; y < (play_step + 1) * ROLL_STEP_H; y++) {
             for (int x = ROLL_X0; x <= ROLL_X1; x++) {
@@ -491,7 +492,7 @@ static void draw_piano_roll(const pattern_t *p, uint8_t track, uint16_t play_ste
     ssd1309_draw_string(0, 8, text, false);
 
     if (held) {
-        const step_t *st = &p->steps[track][held_step];
+        const step_t *st = &steps[held_step];
         char note_str[5];
         note_to_str(st->note, note_str);
         snprintf(text, sizeof(text), "S%02d", held_step + 1);
@@ -528,9 +529,10 @@ static void draw_piano_roll(const pattern_t *p, uint8_t track, uint16_t play_ste
     }
 }
 
-void display_draw_pattern_view(const pattern_t *p, uint8_t track, uint16_t step, uint16_t held_step) {
-    if (p->tracks[track].type == TRACK_TYPE_SYNTH) {
-        draw_piano_roll(p, track, step, held_step);
+void display_draw_pattern_view(uint8_t location, uint8_t track, uint16_t step, uint16_t held_step) {
+    const track_config_t *tc = &g_seq.store.locations[location].tracks[track];
+    if (tc->type == TRACK_TYPE_SYNTH) {
+        draw_piano_roll(location, track, step, held_step);
         return;
     }
 
@@ -547,7 +549,6 @@ void display_draw_pattern_view(const pattern_t *p, uint8_t track, uint16_t step,
 
     // ── Track info line ──
     char info[22];
-    const track_config_t *tc = &p->tracks[track];
     const char *out_str;
     switch (tc->output_mode) {
         case OUTPUT_CV_GATE:    out_str = "CV"; break;
@@ -557,18 +558,18 @@ void display_draw_pattern_view(const pattern_t *p, uint8_t track, uint16_t step,
     bool held = held_step < STEPS_PER_BAR;
     if (held) {
         // Values of the step held for editing replace the track info
-        const step_t *st = &p->steps[track][held_step];
+        const step_t *st = &clip_bar_steps(&g_seq.store, location, track, 0)[held_step];
         char note_str[5];
         note_to_str(st->note, note_str);
         snprintf(info, sizeof(info), "S%02d Note:%-4s Vel:%3d", held_step + 1, note_str, st->velocity);
     } else {
         snprintf(info, sizeof(info), "Ch:%-2d %-4s L:%-2d",
-                 tc->midi_channel + 1, out_str, pattern_get_track_length(p, track));
+                 tc->midi_channel + 1, out_str, pattern_get_track_length(location, track));
     }
     ssd1309_draw_string(0, 10, info, false);
 
     // ── Step grid ──
-    draw_step_grid(p, track, step, held_step);
+    draw_step_grid(location, track, step, held_step);
 
     draw_mutes_and_queue(track);
 }
@@ -585,7 +586,6 @@ void display_draw_kit_lane_view(uint8_t track, uint8_t location, const char *lan
                                 const char *strip, uint16_t playhead) {
     if (track >= NUM_TRACKS) track = 0;
     if (location >= MAX_PATTERNS) location = 0;
-    const pattern_t *p = &g_seq.patterns[location];
 
     char label[4];
     pattern_label(location, label, sizeof(label));
@@ -595,7 +595,8 @@ void display_draw_kit_lane_view(uint8_t track, uint8_t location, const char *lan
     draw_transport_symbol();                // BPM is drawn by ui_render
 
     snprintf(line, sizeof(line), "KIT Ch:%-2d L:%-2d",
-             p->tracks[track].midi_channel + 1, pattern_get_track_length(p, track));
+             g_seq.store.locations[location].tracks[track].midi_channel + 1,
+             pattern_get_track_length(location, track));
     ssd1309_draw_string(0, 10, line, false);
 
     if (strip) draw_kit_strip(GRID_Y, GRID_H, strip, playhead);
@@ -609,8 +610,8 @@ void display_draw_kit_lane_view(uint8_t track, uint8_t location, const char *lan
 
 // ─── Step Edit View ────────────────────────────────────────────
 
-void display_draw_step_edit(const pattern_t *p, uint8_t track, uint16_t step) {
-    const step_t *st = &p->steps[track][step];
+void display_draw_step_edit(uint8_t location, uint8_t track, uint16_t step) {
+    const step_t *st = &clip_bar_steps(&g_seq.store, location, track, 0)[step % STEPS_PER_BAR];
 
     // Header
     char header[22];
@@ -648,7 +649,7 @@ void display_draw_step_edit(const pattern_t *p, uint8_t track, uint16_t step) {
     }
 
     // Step grid with selection marker
-    draw_step_grid(p, track, g_seq.transport.current_track_step[track], step);
+    draw_step_grid(location, track, g_seq.transport.current_track_step[track], step);
 
     // Hint
     ssd1309_draw_string(0, 56, "E1:note E2:vel", false);

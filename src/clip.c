@@ -35,8 +35,9 @@ static uint16_t bar_block(const clip_store_t *s, uint16_t root, uint8_t bar) {
 }
 
 static const block_t *read_bar(const clip_store_t *s, uint16_t root, uint8_t bar) {
-    uint16_t block = bar < CLIP_BARS ? bar_block(s, root, bar) : BLOCK_NONE;
-    return block == BLOCK_NONE ? &empty_bar : &s->pool[block];
+    if (bar >= CLIP_BARS) return &empty_bar;
+    const block_t *block = clip_find_block(s, root, (uint16_t)(bar * STEPS_PER_BAR));
+    return block ? block : &empty_bar;
 }
 
 static bool valid(uint8_t loc, uint8_t track) {

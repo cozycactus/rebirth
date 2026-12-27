@@ -154,7 +154,7 @@ static void reset(void) {
     g_seq.spinlock_ready = true;
     fake_hardware_reset();
     midi_init();
-    for (uint8_t p = 0; p < MAX_PATTERNS; p++) pattern_init(&g_seq.patterns[p], p);
+    patterns_init();
     for (uint8_t track = 0; track < NUM_TRACKS; track++) {
         g_seq.transport.queued_pattern[track] = NO_QUEUED_PATTERN;
     }
@@ -189,7 +189,7 @@ static void press_encoder(uint8_t encoder, button_event_t event) {
     ui_update();
 }
 
-static pattern_t patterns_before[MAX_PATTERNS];
+static clip_store_t store_before;
 
 static void press_step(uint8_t index) {
     step_buttons.pressed = step_buttons.held = (uint16_t)(1u << index);
@@ -212,7 +212,7 @@ static void panel(panel_kind_t kind, uint8_t track, uint8_t row) {
     ui_update();
 }
 
-#define STEP(track, step) g_seq.patterns[0].steps[track][step]
+#define STEP(track, step) clip_get_step(&g_seq.store, 0, track, step)
 
 static void step_down(uint16_t mask) {
     step_buttons.pressed |= mask;
@@ -280,9 +280,9 @@ static void test_session_is_home_and_steps_edit_focus(void) {
     CHECK(ui.mode == UI_SESSION);
     panel(PANEL_PAD, 2, 3);
     press_step(4);
-    CHECK(!(g_seq.patterns[3].steps[2][4].flags & STEP_FLAG_ACTIVE)); // toggles on release
+    CHECK(!(clip_get_step(&g_seq.store, 3, 2, 4).flags & STEP_FLAG_ACTIVE)); // toggles on release
     release_step(4);
-    CHECK(g_seq.patterns[3].steps[2][4].flags & STEP_FLAG_ACTIVE);
+    CHECK(clip_get_step(&g_seq.store, 3, 2, 4).flags & STEP_FLAG_ACTIVE);
     CHECK(sequencer_clip_mask(0) & (1ull << (2 * 8 + 3))); // refreshed for playback
     // TRACK press opens the pattern view on the focus.
     press_encoder(0, BTN_PRESS);
@@ -292,10 +292,10 @@ static void test_session_is_home_and_steps_edit_focus(void) {
 }
 
 static void test_mute_button_mutes_without_editing(void) {
-    memcpy(patterns_before, g_seq.patterns, sizeof(patterns_before));
+    memcpy(&store_before, &g_seq.store, sizeof(store_before));
     panel(PANEL_MUTE, 0, 0);
     CHECK(g_seq.track_mutes == 1);
-    CHECK(memcmp(patterns_before, g_seq.patterns, sizeof(patterns_before)) == 0);
+    CHECK(memcmp(&store_before, &g_seq.store, sizeof(store_before)) == 0);
 }
 
 static void open_editor_from_session(void) {
@@ -311,9 +311,9 @@ static void test_step_editor_targets_the_focus(void) {
     CHECK(ui.selected_track == 2);
     CHECK(g_seq.active_pattern[2] == 3);
     CHECK(ui.edit_step == 4);
-    CHECK(!(g_seq.patterns[3].steps[2][4].flags & STEP_FLAG_ACTIVE));
+    CHECK(!(clip_get_step(&g_seq.store, 3, 2, 4).flags & STEP_FLAG_ACTIVE));
     press_encoder(0, BTN_PRESS);
-    CHECK(g_seq.patterns[3].steps[2][4].flags & STEP_FLAG_ACCENT);
+    CHECK(clip_get_step(&g_seq.store, 3, 2, 4).flags & STEP_FLAG_ACCENT);
 }
 
 static void test_step_edit_returns_to_session(void) {
@@ -330,26 +330,26 @@ static void test_step_edit_returns_to_session(void) {
 }
 
 static void test_step_beyond_length_does_nothing(void) {
-    pattern_set_track_length(&g_seq.patterns[0], 0, 4);
+    pattern_set_track_length(0, 0, 4);
     sequencer_refresh_track_playback(0, 0);
-    memcpy(patterns_before, g_seq.patterns, sizeof(patterns_before));
+    memcpy(&store_before, &g_seq.store, sizeof(store_before));
     press_step(5);
     release_step(5);
     press_step(5);
     long_step(5);
     release_step(5);
-    CHECK(memcmp(patterns_before, g_seq.patterns, sizeof(patterns_before)) == 0);
+    CHECK(memcmp(&store_before, &g_seq.store, sizeof(store_before)) == 0);
     CHECK(ui.mode == UI_SESSION);
 }
 
 static void test_step_release_after_screen_change_does_not_toggle(void) {
-    memcpy(patterns_before, g_seq.patterns, sizeof(patterns_before));
+    memcpy(&store_before, &g_seq.store, sizeof(store_before));
     press_step(2);
     press_encoder(0, BTN_PRESS);
     CHECK(ui.mode == UI_PATTERN_VIEW);
     release_step(2);
-    CHECK(memcmp(patterns_before[0].steps[0], g_seq.patterns[0].steps[0],
-                 sizeof(patterns_before[0].steps[0])) == 0);
+    CHECK(memcmp(clip_bar_steps(&store_before, 0, 0, 0), clip_bar_steps(&g_seq.store, 0, 0, 0),
+                 sizeof(step_t) * STEPS_PER_BAR) == 0);
     // Held through a trip to the pattern view and back: still no toggle.
     press_encoder(0, BTN_LONG_PRESS);
     press_step(2);
@@ -357,8 +357,8 @@ static void test_step_release_after_screen_change_does_not_toggle(void) {
     press_encoder(0, BTN_LONG_PRESS);
     CHECK(ui.mode == UI_SESSION);
     release_step(2);
-    CHECK(memcmp(patterns_before[0].steps[0], g_seq.patterns[0].steps[0],
-                 sizeof(patterns_before[0].steps[0])) == 0);
+    CHECK(memcmp(clip_bar_steps(&store_before, 0, 0, 0), clip_bar_steps(&g_seq.store, 0, 0, 0),
+                 sizeof(step_t) * STEPS_PER_BAR) == 0);
 }
 
 static void test_play_is_the_only_transport_toggle(void) {
@@ -444,8 +444,8 @@ static void test_panic_drops_queued_panel_events(void) {
     step_buttons.held = 0;
     step_buttons.released = (1u << 2) | (1u << 6);
     ui_update();
-    CHECK(!(g_seq.patterns[0].steps[0][2].flags & STEP_FLAG_ACTIVE));
-    CHECK(!(g_seq.patterns[0].steps[0][6].flags & STEP_FLAG_ACTIVE));
+    CHECK(!(clip_get_step(&g_seq.store, 0, 0, 2).flags & STEP_FLAG_ACTIVE));
+    CHECK(!(clip_get_step(&g_seq.store, 0, 0, 6).flags & STEP_FLAG_ACTIVE));
 }
 
 static void test_step_held_from_editor_does_not_reopen_it(void) {
@@ -459,7 +459,7 @@ static void test_step_held_from_editor_does_not_reopen_it(void) {
     CHECK(ui.mode == UI_SESSION);
     release_step(6);
     CHECK(ui.mode == UI_SESSION);
-    CHECK(!(g_seq.patterns[3].steps[2][6].flags & STEP_FLAG_ACTIVE));
+    CHECK(!(clip_get_step(&g_seq.store, 3, 2, 6).flags & STEP_FLAG_ACTIVE));
 }
 
 static void test_panic_consumes_staggered_holds_and_releases(void) {
@@ -490,11 +490,11 @@ static void test_accent_can_combine_with_slide_or_tie(void) {
     CHECK(ui.mode == UI_STEP_EDIT);
     press_encoder(0, BTN_PRESS);
     press_encoder(0, BTN_LONG_PRESS);
-    CHECK(g_seq.patterns[0].steps[0][0].flags == (STEP_FLAG_ACCENT | STEP_FLAG_SLIDE));
+    CHECK(clip_get_step(&g_seq.store, 0, 0, 0).flags == (STEP_FLAG_ACCENT | STEP_FLAG_SLIDE));
     press_encoder(1, BTN_LONG_PRESS);
-    CHECK(g_seq.patterns[0].steps[0][0].flags == (STEP_FLAG_ACCENT | STEP_FLAG_TIE));
+    CHECK(clip_get_step(&g_seq.store, 0, 0, 0).flags == (STEP_FLAG_ACCENT | STEP_FLAG_TIE));
     press_encoder(0, BTN_PRESS);
-    CHECK(g_seq.patterns[0].steps[0][0].flags == STEP_FLAG_TIE);
+    CHECK(clip_get_step(&g_seq.store, 0, 0, 0).flags == STEP_FLAG_TIE);
 }
 
 static void test_long_config_press_never_mutes(void) {
@@ -531,8 +531,8 @@ static void test_selector_leds_show_stored_mutes(void) {
     CHECK(ui.mode == UI_PATTERN_SELECT);
     ui_update();
     CHECK((led_mask & 0xFF) == 0xFF);
-    g_seq.patterns[g_seq.transport.current_pattern[2]].tracks[2].muted = true;
-    g_seq.patterns[9].tracks[3].muted = true;   // not where track 4 plays
+    g_seq.store.locations[g_seq.transport.current_pattern[2]].tracks[2].muted = true;
+    g_seq.store.locations[9].tracks[3].muted = true;   // not where track 4 plays
     seq_set_track_mute(5, true);
     ui_update();
     CHECK((led_mask & 0xFF) == (0xFF & ~((1u << 2) | (1u << 5))));
@@ -577,16 +577,16 @@ static void test_song_editor_lights_its_three_buttons(void) {
 }
 
 static void test_nonplaying_editor_hides_playhead(void) {
-    g_seq.patterns[3].tracks[0].type = TRACK_TYPE_DRUM;     // the step grid; the roll has its own test
+    g_seq.store.locations[3].tracks[0].type = TRACK_TYPE_DRUM;     // the step grid; the roll has its own test
     transport_start();
     g_seq.active_pattern[0] = 3;
     g_seq.transport.current_track_step[0] = 0;
     display_clear();
-    display_draw_pattern_view(&g_seq.patterns[3], 0, 0, -1);
+    display_draw_pattern_view(3, 0, 0, -1);
     uint8_t without_playhead[OLED_BUF_SIZE];
     memcpy(without_playhead, ssd1309_get_framebuffer(), sizeof(without_playhead));
     display_clear();
-    display_draw_pattern_view(&g_seq.patterns[3], 0, NO_QUEUED_PATTERN, -1);
+    display_draw_pattern_view(3, 0, NO_QUEUED_PATTERN, -1);
     CHECK(memcmp(without_playhead, ssd1309_get_framebuffer(), sizeof(without_playhead)) == 0);
 }
 
@@ -594,15 +594,15 @@ static void test_step_release_toggles_the_cell_focused_at_press(void) {
     press_step(4);                          // cell (track 0, location 0)
     panel(PANEL_PAD, 2, 3);                 // the focus moves by a pad
     release_step(4);
-    CHECK(g_seq.patterns[0].steps[0][4].flags & STEP_FLAG_ACTIVE);
-    CHECK(!(g_seq.patterns[3].steps[2][4].flags & STEP_FLAG_ACTIVE));
+    CHECK(clip_get_step(&g_seq.store, 0, 0, 4).flags & STEP_FLAG_ACTIVE);
+    CHECK(!(clip_get_step(&g_seq.store, 3, 2, 4).flags & STEP_FLAG_ACTIVE));
     press_step(5);                          // cell (2, 3)
     deltas[0] = 1;                          // the focus moves by TRACK
     ui_update();
     CHECK(session_get_focus().track == 3 && session_get_focus().location == 0);
     release_step(5);
-    CHECK(g_seq.patterns[3].steps[2][5].flags & STEP_FLAG_ACTIVE);
-    CHECK(!(g_seq.patterns[0].steps[3][5].flags & STEP_FLAG_ACTIVE));
+    CHECK(clip_get_step(&g_seq.store, 3, 2, 5).flags & STEP_FLAG_ACTIVE);
+    CHECK(!(clip_get_step(&g_seq.store, 0, 3, 5).flags & STEP_FLAG_ACTIVE));
 }
 
 static void test_step_long_press_opens_the_cell_focused_at_press(void) {
@@ -614,8 +614,8 @@ static void test_step_long_press_opens_the_cell_focused_at_press(void) {
     CHECK(ui.mode == UI_STEP_EDIT);
     CHECK(ui.selected_track == 2 && g_seq.active_pattern[2] == 3 && ui.edit_step == 6);
     release_step(6);
-    CHECK(!(g_seq.patterns[3].steps[2][6].flags & STEP_FLAG_ACTIVE));
-    CHECK(!(g_seq.patterns[0].steps[3][6].flags & STEP_FLAG_ACTIVE));
+    CHECK(!(clip_get_step(&g_seq.store, 3, 2, 6).flags & STEP_FLAG_ACTIVE));
+    CHECK(!(clip_get_step(&g_seq.store, 0, 3, 6).flags & STEP_FLAG_ACTIVE));
 }
 
 static void test_long_press_begun_on_another_screen_is_dropped(void) {
@@ -638,8 +638,8 @@ static void test_second_held_step_does_not_toggle_in_the_editor(void) {
     CHECK(ui.mode == UI_STEP_EDIT && ui.edit_step == 2);
     long_step(3);                           // pressed in the Session view
     CHECK(ui.mode == UI_STEP_EDIT);
-    CHECK(!(g_seq.patterns[0].steps[0][3].flags & STEP_FLAG_ACTIVE));
-    CHECK(!(g_seq.patterns[0].steps[0][2].flags & STEP_FLAG_ACTIVE));
+    CHECK(!(clip_get_step(&g_seq.store, 0, 0, 3).flags & STEP_FLAG_ACTIVE));
+    CHECK(!(clip_get_step(&g_seq.store, 0, 0, 2).flags & STEP_FLAG_ACTIVE));
 }
 
 static void test_play_pressed_during_panic_does_not_fire_after_it(void) {
@@ -677,15 +677,20 @@ static void write_old_save(void) {
     memcpy(old, &(uint32_t){0x52425448u}, sizeof(uint32_t));    // 'RBTH'
     old[4] = 4;
     for (uint8_t i = 0; i < MAX_PATTERNS; i++) {
-        const pattern_t *p = &g_seq.patterns[i];
+        const location_t *l = &g_seq.store.locations[i];
         old_pattern_t record;
         memset(&record, 0, sizeof(record));
-        memcpy(record.steps, p->steps, sizeof(record.steps));
-        memcpy(record.tracks, p->tracks, sizeof(record.tracks));
-        memcpy(record.track_length, p->track_length, sizeof(record.track_length));
-        memcpy(record.name, p->name, sizeof(record.name));
-        record.length = p->length;
-        record.swing = p->swing;
+        for (uint8_t t = 0; t < 8; t++) {
+            for (uint8_t s = 0; s < 16; s++) {
+                step_t step = clip_get_step(&g_seq.store, i, t, s);
+                memcpy(&record.steps[t][s], &step, sizeof(record.steps[t][s]));
+            }
+            record.track_length[t] = (uint8_t)pattern_get_track_length(i, t);
+        }
+        memcpy(record.tracks, l->tracks, sizeof(record.tracks));
+        memcpy(record.name, l->name, sizeof(record.name));
+        record.length = 16;
+        record.swing = l->swing;
         memcpy(old + 256 + i * sizeof(record), &record, sizeof(record));
     }
 }
@@ -694,14 +699,14 @@ static void write_old_save(void) {
 // names it: it may be older than the save the user meant.
 static void test_load_of_the_old_save_says_so(void) {
     memset(fake_flash, 0xFF, sizeof(fake_flash));
-    pattern_set_step(&g_seq.patterns[5], 2, 3, 64, 100, STEP_FLAG_ACTIVE);
+    pattern_set_step(5, 2, 3, 64, 100, STEP_FLAG_ACTIVE);
     write_old_save();
-    pattern_clear(&g_seq.patterns[5]);
+    clip_clear(&g_seq.store, 5, 2);
     press_encoder(1, BTN_LONG_PRESS);
     CHECK(ui.mode == UI_PATTERN_SELECT);
     step_down(1u << 9);                     // step 10: load
     CHECK(strcmp(ui.notify_msg, "OLD SAVE LOADED") == 0);
-    CHECK(g_seq.patterns[5].steps[2][3].note == 64);
+    CHECK(clip_get_step(&g_seq.store, 5, 2, 3).note == 64);
     memset(fake_flash, 0xFF, sizeof(fake_flash));
 }
 
@@ -729,7 +734,7 @@ static void test_step_held_through_save_or_load_does_not_mute(void) {
 }
 
 static void test_track_config_edit_reaches_all_locations(void) {
-    uint8_t old = g_seq.patterns[0].tracks[0].midi_channel;
+    uint8_t old = g_seq.store.locations[0].tracks[0].midi_channel;
     press_encoder(1, BTN_LONG_PRESS);
     CHECK(ui.mode == UI_PATTERN_SELECT);
     press_step(0);                  // a long press needs a press on this screen
@@ -740,13 +745,13 @@ static void test_track_config_edit_reaches_all_locations(void) {
     deltas[1] = 1;
     ui_update();
     for (uint8_t p = 0; p < MAX_PATTERNS; p++) {
-        CHECK(g_seq.patterns[p].tracks[0].midi_channel == old + 1);
+        CHECK(g_seq.store.locations[p].tracks[0].midi_channel == old + 1);
     }
 }
 
 static void test_session_lights_reach_the_chain(void) {
     CHECK(rgb_inits == 1);
-    pattern_set_step(&g_seq.patterns[0], 0, 0, 60, 100, STEP_FLAG_ACTIVE);
+    pattern_set_step(0, 0, 0, 60, 100, STEP_FLAG_ACTIVE);
     sequencer_refresh_track_playback(0, 0);
     transport_start();
     tick();
@@ -778,15 +783,15 @@ static void test_stopped_lights_blink_on_a_120_bpm_clock(void) {
 }
 
 static void test_session_step_leds_show_focus_steps(void) {
-    pattern_set_step(&g_seq.patterns[3], 2, 0, 60, 100, STEP_FLAG_ACTIVE);
-    pattern_set_step(&g_seq.patterns[3], 2, 4, 60, 100, STEP_FLAG_ACTIVE);
+    pattern_set_step(3, 2, 0, 60, 100, STEP_FLAG_ACTIVE);
+    pattern_set_step(3, 2, 4, 60, 100, STEP_FLAG_ACTIVE);
     sequencer_refresh_track_playback(2, 3);
     push_panel(PANEL_PAD, 2, 3);
     ui_update();
     ui_render();    // the Session mask is written once per frame
     CHECK(led_mask == 0x0011);
     // Steps beyond the cell's length stay dark.
-    pattern_set_track_length(&g_seq.patterns[3], 2, 4);
+    pattern_set_track_length(3, 2, 4);
     sequencer_refresh_track_playback(2, 3);
     ui_update();
     ui_render();
@@ -796,8 +801,8 @@ static void test_session_step_leds_show_focus_steps(void) {
 static void test_session_step_leds_blink_playhead(void) {
     // The focus (track 0, location 0) plays with length 3, so its step 2 comes
     // round at global step 2 (8th-note phase off) and again at 5 (phase on).
-    pattern_set_step(&g_seq.patterns[0], 0, 0, 60, 100, STEP_FLAG_ACTIVE);
-    pattern_set_track_length(&g_seq.patterns[0], 0, 3);
+    pattern_set_step(0, 0, 0, 60, 100, STEP_FLAG_ACTIVE);
+    pattern_set_track_length(0, 0, 3);
     sequencer_refresh_track_playback(0, 0);
     transport_start();
     pulses(2 * PULSES_PER_STEP + 1);
@@ -919,7 +924,7 @@ static void test_session_oled_renders(void) {
     CHECK(memcmp(rendered, ssd1309_get_framebuffer(), sizeof(rendered)) == 0);
     // Track 1 moved to A2 (stopped: at once), then playing at global step 5.
     panel(PANEL_PAD, 1, 1);
-    pattern_set_track_length(&g_seq.patterns[1], 1, 7);
+    pattern_set_track_length(1, 1, 7);
     sequencer_refresh_track_playback(1, 1);
     transport_start();
     pulses(5 * PULSES_PER_STEP + 1);
@@ -1045,8 +1050,8 @@ static void test_grid_tap_beside_a_held_step(void) {
 
 static void test_grid_two_held_steps_edit_independently(void) {
     enter_pattern_view();
-    pattern_set_step(&g_seq.patterns[0], 0, 2, 60, 100, STEP_FLAG_ACTIVE);
-    pattern_set_step(&g_seq.patterns[0], 0, 9, 72, 40,
+    pattern_set_step(0, 0, 2, 60, 100, STEP_FLAG_ACTIVE);
+    pattern_set_step(0, 0, 9, 72, 40,
                      STEP_FLAG_ACTIVE | STEP_FLAG_ACCENT);
     step_down((1u << 2) | (1u << 9));
     turn(0, 1);
@@ -1065,8 +1070,8 @@ static void test_grid_two_held_steps_edit_independently(void) {
 
 static void test_grid_hold_leaves_unheld_steps_alone(void) {
     enter_pattern_view();
-    pattern_set_step(&g_seq.patterns[0], 0, 3, 40, 60, STEP_FLAG_ACTIVE);
-    pattern_set_step(&g_seq.patterns[0], 1, 4, 50, 70, STEP_FLAG_ACTIVE);
+    pattern_set_step(0, 0, 3, 40, 60, STEP_FLAG_ACTIVE);
+    pattern_set_step(0, 1, 4, 50, 70, STEP_FLAG_ACTIVE);
     step_down(1u << 4);
     turn(0, 5);
     encoder_short(0);
@@ -1084,13 +1089,13 @@ static void test_grid_hold_edits_the_edited_pattern_not_the_playing_one(void) {
     turn(0, 2);                             // track 3
     CHECK(ui.selected_track == 2);
     g_seq.active_pattern[2] = 3;            // editor on A4 while A1 plays
-    pattern_set_step(&g_seq.patterns[3], 2, 4, 60, 100, STEP_FLAG_ACTIVE);
-    pattern_set_step(&g_seq.patterns[0], 2, 4, 70, 100, STEP_FLAG_ACTIVE);
+    pattern_set_step(3, 2, 4, 60, 100, STEP_FLAG_ACTIVE);
+    pattern_set_step(0, 2, 4, 70, 100, STEP_FLAG_ACTIVE);
     step_down(1u << 4);
     turn(0, 3);
-    CHECK(g_seq.patterns[3].steps[2][4].note == 63);
+    CHECK(clip_get_step(&g_seq.store, 3, 2, 4).note == 63);
     CHECK(STEP(2, 4).note == 70);
-    CHECK(g_seq.patterns[3].steps[0][4].flags == 0);    // track 0 untouched
+    CHECK(clip_get_step(&g_seq.store, 3, 0, 4).flags == 0);    // track 0 untouched
     CHECK(STEP(0, 4).flags == 0);
     step_up(1u << 4);
 }
@@ -1353,7 +1358,7 @@ static void test_last_note_seeds_the_step_edit_long_press(void) {
 static void test_step_edit_turn_sets_the_last_note(void) {
     press_encoder(0, BTN_PRESS);
     press_encoder(0, BTN_PRESS);
-    pattern_set_step(&g_seq.patterns[0], 0, 0, 50, 100, STEP_FLAG_ACTIVE);
+    pattern_set_step(0, 0, 0, 50, 100, STEP_FLAG_ACTIVE);
     turn(0, 4);
     CHECK(STEP(0, 0).note == 54);
     CHECK(ui.last_note[0] == 54);
@@ -1373,7 +1378,7 @@ static void test_last_note_two_held_empty_steps_turn_together(void) {
 }
 
 static void test_last_note_does_not_touch_a_step_that_has_a_note(void) {
-    pattern_set_step(&g_seq.patterns[0], 0, 3, 45, 100, STEP_FLAG_ACTIVE);
+    pattern_set_step(0, 0, 3, 45, 100, STEP_FLAG_ACTIVE);
     press_step(3);
     release_step(3);                        // off
     CHECK(STEP(0, 3).flags == 0);
@@ -1385,8 +1390,8 @@ static void test_last_note_does_not_touch_a_step_that_has_a_note(void) {
 }
 
 static void test_last_note_comes_from_the_lowest_held_step(void) {
-    pattern_set_step(&g_seq.patterns[0], 0, 2, 50, 100, STEP_FLAG_ACTIVE);
-    pattern_set_step(&g_seq.patterns[0], 0, 9, 70, 100, STEP_FLAG_ACTIVE);
+    pattern_set_step(0, 0, 2, 50, 100, STEP_FLAG_ACTIVE);
+    pattern_set_step(0, 0, 9, 70, 100, STEP_FLAG_ACTIVE);
     enter_pattern_view();
     step_down((1u << 2) | (1u << 9));
     turn(0, 3);
@@ -1396,8 +1401,8 @@ static void test_last_note_comes_from_the_lowest_held_step(void) {
     step_up((1u << 2) | (1u << 9));
     // The lowest target counts also when clamping left it unchanged.
     reset();
-    pattern_set_step(&g_seq.patterns[0], 0, 2, 0, 100, STEP_FLAG_ACTIVE);
-    pattern_set_step(&g_seq.patterns[0], 0, 9, 50, 100, STEP_FLAG_ACTIVE);
+    pattern_set_step(0, 0, 2, 0, 100, STEP_FLAG_ACTIVE);
+    pattern_set_step(0, 0, 9, 50, 100, STEP_FLAG_ACTIVE);
     enter_pattern_view();
     step_down((1u << 2) | (1u << 9));
     turn(0, -1);
@@ -1445,7 +1450,7 @@ static void test_last_note_ignores_drums_velocity_and_clamped_turns(void) {
     turn(1, -10);                           // velocity only
     CHECK(ui.last_note[0] == 50);
     step_up(1u << 4);
-    pattern_set_step(&g_seq.patterns[0], 0, 8, 127, 100, STEP_FLAG_ACTIVE);
+    pattern_set_step(0, 0, 8, 127, 100, STEP_FLAG_ACTIVE);
     step_down(1u << 8);
     turn(0, 5);                             // clamped: no note changed
     CHECK(STEP(0, 8).note == 127);
@@ -1498,21 +1503,19 @@ static bool same_transport(const transport_snapshot_t *a, const transport_snapsh
 }
 
 // Location 0 of track 0 gets two steps, a kit word and a length of 8; every
-// other location is left as pattern_init made it.
+// other location is left as patterns_init made it.
 static void fill_source_clip(uint8_t location) {
-    pattern_t *p = &g_seq.patterns[location];
-    pattern_set_step(p, 0, 3, 70, 90, STEP_FLAG_ACTIVE | STEP_FLAG_SLIDE);
-    pattern_set_step(p, 0, 9, 55, 40, STEP_FLAG_ACTIVE | STEP_FLAG_ACCENT);
-    p->kit_steps[0][2] = 0x155u;
-    pattern_set_track_length(p, 0, 8);
+    pattern_set_step(location, 0, 3, 70, 90, STEP_FLAG_ACTIVE | STEP_FLAG_SLIDE);
+    pattern_set_step(location, 0, 9, 55, 40, STEP_FLAG_ACTIVE | STEP_FLAG_ACCENT);
+    clip_set_kit(&g_seq.store, location, 0, 2, 0x155u);
+    pattern_set_track_length(location, 0, 8);
 }
 
 static bool clip_equals(uint8_t a, uint8_t b, uint8_t track) {
-    const pattern_t *pa = &g_seq.patterns[a];
-    const pattern_t *pb = &g_seq.patterns[b];
-    return memcmp(pa->steps[track], pb->steps[track], sizeof(pa->steps[track])) == 0 &&
-           memcmp(pa->kit_steps[track], pb->kit_steps[track], sizeof(pa->kit_steps[track])) == 0 &&
-           pattern_get_track_length(pa, track) == pattern_get_track_length(pb, track);
+    const clip_store_t *s = &g_seq.store;
+    return memcmp(clip_bar_steps(s, a, track, 0), clip_bar_steps(s, b, track, 0), sizeof(step_t) * STEPS_PER_BAR) == 0 &&
+           memcmp(clip_bar_kit(s, a, track, 0), clip_bar_kit(s, b, track, 0), sizeof(uint32_t) * STEPS_PER_BAR) == 0 &&
+           pattern_get_track_length(a, track) == pattern_get_track_length(b, track);
 }
 
 static void test_copy_hold_then_press_copies_the_clip(void) {
@@ -1522,9 +1525,9 @@ static void test_copy_hold_then_press_copies_the_clip(void) {
     sleep_ms(PAD_COPY_HOLD_MS);
     hold_pad(0, 2);
     CHECK(clip_equals(0, 2, 0));
-    CHECK(g_seq.patterns[2].steps[0][3].note == 70);
-    CHECK(g_seq.patterns[2].kit_steps[0][2] == 0x155u);
-    CHECK(pattern_get_track_length(&g_seq.patterns[2], 0) == 8);
+    CHECK(clip_get_step(&g_seq.store, 2, 0, 3).note == 70);
+    CHECK(clip_get_kit(&g_seq.store, 2, 0, 2) == 0x155u);
+    CHECK(pattern_get_track_length(2, 0) == 8);
     transport_snapshot_t after = transport_now();
     CHECK(same_transport(&before, &after));
     session_focus_t focus = session_get_focus();
@@ -1657,14 +1660,14 @@ static void test_copy_ignores_a_pad_reported_down_without_a_press(void) {
 
 static void test_copy_takes_the_longest_held_source(void) {
     fill_source_clip(1);                                // the longer-held pad, a higher row
-    pattern_set_step(&g_seq.patterns[0], 0, 5, 80, 100, STEP_FLAG_ACTIVE);
+    pattern_set_step(0, 0, 5, 80, 100, STEP_FLAG_ACTIVE);
     hold_pad(0, 1);
     sleep_ms(200);
     hold_pad(0, 0);
     sleep_ms(600);
     hold_pad(0, 2);
     CHECK(clip_equals(1, 2, 0));
-    CHECK(g_seq.patterns[2].steps[0][5].flags == 0);
+    CHECK(clip_get_step(&g_seq.store, 2, 0, 5).flags == 0);
     hold_pad(0, 3);                                     // a third press copies the same source
     CHECK(clip_equals(1, 3, 0));
     CHECK(strcmp(ui.notify_msg, "COPY A2>A4") == 0);
@@ -1716,16 +1719,16 @@ static void test_copy_leaves_a_held_step_on_its_cell(void) {
     hold_pad(0, 2);
     CHECK(session_get_focus().location == 2);
     step_up(1u << 4);
-    CHECK(g_seq.patterns[0].steps[0][4].flags == STEP_FLAG_ACTIVE);
-    CHECK(g_seq.patterns[2].steps[0][4].flags == 0);
+    CHECK(clip_get_step(&g_seq.store, 0, 0, 4).flags == STEP_FLAG_ACTIVE);
+    CHECK(clip_get_step(&g_seq.store, 2, 0, 4).flags == 0);
     step_down(1u << 5);                                 // pressed after the copy
     step_up(1u << 5);
-    CHECK(g_seq.patterns[2].steps[0][5].flags == STEP_FLAG_ACTIVE);
-    CHECK(g_seq.patterns[0].steps[0][5].flags == 0);
+    CHECK(clip_get_step(&g_seq.store, 2, 0, 5).flags == STEP_FLAG_ACTIVE);
+    CHECK(clip_get_step(&g_seq.store, 0, 0, 5).flags == 0);
 }
 
 static void test_copy_over_the_playing_clip_is_heard(void) {
-    pattern_set_step(&g_seq.patterns[1], 0, 1, 72, 100, STEP_FLAG_ACTIVE);
+    pattern_set_step(1, 0, 1, 72, 100, STEP_FLAG_ACTIVE);
     transport_start();
     timer_hw->alarm[0] = pulse_interval_us;
     tick();                                             // step 1 plays; nothing is on it
@@ -1738,13 +1741,13 @@ static void test_copy_over_the_playing_clip_is_heard(void) {
 }
 
 static void test_copy_takes_a_kit_clips_kit_steps(void) {
-    g_seq.patterns[0].tracks[1].type = TRACK_TYPE_KIT;
-    g_seq.patterns[0].kit_steps[1][3] = kit_press(0, KIT_LANE_BD);
-    CHECK(g_seq.patterns[0].kit_steps[1][3] != 0);
+    g_seq.store.locations[0].tracks[1].type = TRACK_TYPE_KIT;
+    clip_set_kit(&g_seq.store, 0, 1, 3, kit_press(0, KIT_LANE_BD));
+    CHECK(clip_get_kit(&g_seq.store, 0, 1, 3) != 0);
     hold_pad(1, 0);
     sleep_ms(PAD_COPY_HOLD_MS);
     hold_pad(1, 2);
-    CHECK(g_seq.patterns[2].kit_steps[1][3] == g_seq.patterns[0].kit_steps[1][3]);
+    CHECK(clip_get_kit(&g_seq.store, 2, 1, 3) == clip_get_kit(&g_seq.store, 0, 1, 3));
     CHECK(clip_equals(0, 2, 1));
     CHECK(strcmp(ui.notify_msg, "COPY A1>A3") == 0);
 }
@@ -1770,7 +1773,7 @@ static void check_info_line(const char *expected) {
 
 static void test_held_step_line_is_rendered(void) {
     uint8_t idle[OLED_BUF_SIZE];
-    g_seq.patterns[0].tracks[0].type = TRACK_TYPE_DRUM;     // the step grid; the roll has its own test
+    g_seq.store.locations[0].tracks[0].type = TRACK_TYPE_DRUM;     // the step grid; the roll has its own test
     enter_pattern_view();
     render();
     memcpy(idle, ssd1309_get_framebuffer(), sizeof(idle));
@@ -1785,11 +1788,10 @@ static void test_held_step_line_is_rendered(void) {
 }
 
 static void test_held_step_line_shows_lowest_held_step(void) {
-    g_seq.patterns[0].tracks[0].type = TRACK_TYPE_DRUM;     // the step grid; the roll has its own test
+    g_seq.store.locations[0].tracks[0].type = TRACK_TYPE_DRUM;     // the step grid; the roll has its own test
     enter_pattern_view();
     step_down(1u << 9);
-    STEP(0, 9).note = 1;                    // a drum step has a fixed note: set it directly
-    STEP(0, 9).velocity = 127;
+    pattern_set_step(0, 0, 9, 1, 127, STEP(0, 9).flags);    // a drum step has a fixed note: set it directly
     render();
     check_info_line("S10 Note:C#-1 Vel:127");
     step_down(1u << 2);                     // a lower step joins
@@ -1819,11 +1821,11 @@ static bool px(int x, int y) { return ssd1309_get_pixel((uint8_t)x, (uint8_t)y);
 
 static void roll_draw(uint8_t step, int8_t held_step) {
     display_clear();
-    display_draw_pattern_view(&g_seq.patterns[0], 0, step, held_step);
+    display_draw_pattern_view(0, 0, step, held_step);
 }
 
 static void roll_note(uint8_t step, uint8_t note, uint8_t flags) {
-    pattern_set_step(&g_seq.patterns[0], 0, step, note, 100, STEP_FLAG_ACTIVE | flags);
+    pattern_set_step(0, 0, step, note, 100, STEP_FLAG_ACTIVE | flags);
 }
 
 // True when every pixel of the rectangle is `on`.
@@ -1925,7 +1927,7 @@ static void test_roll_held_note_stays_in_the_window(void) {
     reset();
     roll_note(0, 30, 0);
     roll_note(1, 90, 0);
-    pattern_set_track_length(&g_seq.patterns[0], 0, 4);
+    pattern_set_track_length(0, 0, 4);
     roll_note(9, 60, 0);
     roll_draw(NO_QUEUED_PATTERN, -1);
     uint8_t free_window[OLED_BUF_SIZE];
@@ -1984,7 +1986,7 @@ static void test_roll_slide_needs_a_next_step_that_is_on_and_inside_the_length(v
     reset();
     roll_note(1, 40, STEP_FLAG_SLIDE);      // next step on but beyond the length
     roll_note(2, 50, 0);
-    pattern_set_track_length(&g_seq.patterns[0], 0, 2);
+    pattern_set_track_length(0, 0, 2);
     roll_draw(NO_QUEUED_PATTERN, -1);
     CHECK(lit_in(24, 7, 127, 7) == 0);
     reset();
@@ -2027,7 +2029,7 @@ static void test_roll_tie_is_one_pixel_with_or_without_accent(void) {
 static void test_roll_steps_beyond_the_length_are_dotted_and_empty(void) {
     roll_note(1, 60, 0);
     roll_note(6, 100, 0);                   // beyond the length: no block, no window effect
-    pattern_set_track_length(&g_seq.patterns[0], 0, 4);
+    pattern_set_track_length(0, 0, 4);
     roll_draw(NO_QUEUED_PATTERN, -1);
     CHECK(rect_is(72, 4, 74, 6, true));     // window still centred on 60
     for (int s = 4; s < 16; s++) {
@@ -2069,10 +2071,10 @@ static void roll_expect_inversion(uint8_t step, bool inverted) {
 static void test_roll_inverts_only_the_playing_step(void) {
     roll_note(0, 60, 0);
     roll_note(2, 64, STEP_FLAG_ACCENT);
-    pattern_set_track_length(&g_seq.patterns[0], 0, 8);
+    pattern_set_track_length(0, 0, 8);
     roll_expect_inversion(2, false);                    // stopped
     transport_start();
-    CHECK(seq_playing_pattern(0) == &g_seq.patterns[0]);
+    CHECK(seq_playing_pattern(0) == 0);
     roll_expect_inversion(2, true);
     roll_expect_inversion(0, true);
     roll_expect_inversion(7, true);
@@ -2080,19 +2082,19 @@ static void test_roll_inverts_only_the_playing_step(void) {
     roll_expect_inversion(12, false);
     // Viewing another location than the one the track plays.
     // The viewed clip has a note on the step, so an inversion would show.
-    g_seq.patterns[3].tracks[0].type = TRACK_TYPE_SYNTH;
-    pattern_set_step(&g_seq.patterns[3], 0, 2, 64, 100, STEP_FLAG_ACTIVE);
+    g_seq.store.locations[3].tracks[0].type = TRACK_TYPE_SYNTH;
+    pattern_set_step(3, 0, 2, 64, 100, STEP_FLAG_ACTIVE);
     display_clear();
-    display_draw_pattern_view(&g_seq.patterns[3], 0, NO_QUEUED_PATTERN, -1);
+    display_draw_pattern_view(3, 0, NO_QUEUED_PATTERN, -1);
     uint8_t plain[OLED_BUF_SIZE];
     memcpy(plain, ssd1309_get_framebuffer(), sizeof(plain));
     display_clear();
-    display_draw_pattern_view(&g_seq.patterns[3], 0, 2, -1);
+    display_draw_pattern_view(3, 0, 2, -1);
     CHECK(memcmp(plain, ssd1309_get_framebuffer(), sizeof(plain)) == 0);
 }
 
 static void test_roll_held_step_marks_column_23_and_fills_info_lines_2_to_5(void) {
-    pattern_set_step(&g_seq.patterns[0], 0, 5, 70, 100,
+    pattern_set_step(0, 0, 5, 70, 100,
                      STEP_FLAG_ACTIVE | STEP_FLAG_ACCENT | STEP_FLAG_SLIDE | STEP_FLAG_TIE);
     roll_draw(NO_QUEUED_PATTERN, -1);
     CHECK(lit_in(23, 0, 23, 63) == 0);
@@ -2104,7 +2106,7 @@ static void test_roll_held_step_marks_column_23_and_fills_info_lines_2_to_5(void
     CHECK(info_is(3, "A#4"));
     CHECK(info_is(4, "v100"));
     CHECK(info_is(5, "AST"));
-    pattern_set_step(&g_seq.patterns[0], 0, 5, 70, 100, STEP_FLAG_ACTIVE | STEP_FLAG_TIE);
+    pattern_set_step(0, 0, 5, 70, 100, STEP_FLAG_ACTIVE | STEP_FLAG_TIE);
     roll_draw(NO_QUEUED_PATTERN, 5);
     CHECK(info_is(5, "T"));
     // An empty held step still shows its values.
@@ -2130,12 +2132,12 @@ static void test_roll_empty_clip_centres_the_window_on_c4(void) {
 static void test_roll_info_column_lines_0_1_6_7(void) {
     g_seq.active_pattern[2] = 9;            // B2
     g_seq.transport.queued_pattern[2] = 3;  // a queue and the mutes are not drawn here
-    pattern_set_track_length(&g_seq.patterns[9], 2, 7);
-    pattern_set_step(&g_seq.patterns[9], 2, 0, 1, 100, STEP_FLAG_ACTIVE);
-    pattern_set_step(&g_seq.patterns[9], 2, 1, 27, 100, STEP_FLAG_ACTIVE);  // 26 apart: window from C#-1
+    pattern_set_track_length(9, 2, 7);
+    pattern_set_step(9, 2, 0, 1, 100, STEP_FLAG_ACTIVE);
+    pattern_set_step(9, 2, 1, 27, 100, STEP_FLAG_ACTIVE);  // 26 apart: window from C#-1
     g_seq.transport.bpm = 145.4f;
     display_clear();
-    display_draw_pattern_view(&g_seq.patterns[9], 2, NO_QUEUED_PATTERN, -1);
+    display_draw_pattern_view(9, 2, NO_QUEUED_PATTERN, -1);
     CHECK(info_is(0, "B2T3"));
     CHECK(info_is(1, "L7"));
     CHECK(info_is_blank(2) && info_is_blank(3) && info_is_blank(4) && info_is_blank(5));
@@ -2143,7 +2145,7 @@ static void test_roll_info_column_lines_0_1_6_7(void) {
     CHECK(info_is(7, "145"));
     g_seq.transport.bpm = 99.6f;
     display_clear();
-    display_draw_pattern_view(&g_seq.patterns[9], 2, NO_QUEUED_PATTERN, -1);
+    display_draw_pattern_view(9, 2, NO_QUEUED_PATTERN, -1);
     CHECK(info_is(7, "100"));
 }
 
@@ -2151,13 +2153,11 @@ static void test_roll_info_text_stays_left_of_column_24(void) {
     // An empty clip draws nothing in the roll but its beat lines, so text that
     // overran the info column would show up as extra pixels. The held step is
     // off, so it adds none either, yet its flags and values still print.
-    g_seq.patterns[0].steps[0][4].note = 1;
-    g_seq.patterns[0].steps[0][4].velocity = 127;
-    g_seq.patterns[0].steps[0][4].flags = STEP_FLAG_ACCENT | STEP_FLAG_SLIDE | STEP_FLAG_TIE;
+    pattern_set_step(0, 0, 4, 1, 127, STEP_FLAG_ACCENT | STEP_FLAG_SLIDE | STEP_FLAG_TIE);
     g_seq.transport.bpm = 300.0f;
     g_seq.active_pattern[0] = 31;           // D8
     display_clear();
-    display_draw_pattern_view(&g_seq.patterns[0], 0, NO_QUEUED_PATTERN, 4);
+    display_draw_pattern_view(0, 0, NO_QUEUED_PATTERN, 4);
     CHECK(lit_in(24, 0, 127, 63) == 3 * ROLL_BEAT_PIXELS);
     CHECK(info_is(0, "D8T1"));
     CHECK(info_is(2, "S05"));
@@ -2177,17 +2177,17 @@ static uint32_t frame_hash(void) {
 }
 
 static void test_drum_cell_keeps_the_step_grid_picture(void) {
-    g_seq.patterns[0].tracks[0].type = TRACK_TYPE_DRUM;
-    pattern_set_step(&g_seq.patterns[0], 0, 0, 36, 100, STEP_FLAG_ACTIVE | STEP_FLAG_ACCENT);
-    pattern_set_step(&g_seq.patterns[0], 0, 3, 36, 100, STEP_FLAG_ACTIVE | STEP_FLAG_SLIDE);
-    pattern_set_step(&g_seq.patterns[0], 0, 5, 36, 100, STEP_FLAG_ACTIVE | STEP_FLAG_TIE);
-    pattern_set_track_length(&g_seq.patterns[0], 0, 12);
+    g_seq.store.locations[0].tracks[0].type = TRACK_TYPE_DRUM;
+    pattern_set_step(0, 0, 0, 36, 100, STEP_FLAG_ACTIVE | STEP_FLAG_ACCENT);
+    pattern_set_step(0, 0, 3, 36, 100, STEP_FLAG_ACTIVE | STEP_FLAG_SLIDE);
+    pattern_set_step(0, 0, 5, 36, 100, STEP_FLAG_ACTIVE | STEP_FLAG_TIE);
+    pattern_set_track_length(0, 0, 12);
     g_seq.transport.queued_pattern[0] = 4;
     display_clear();
-    display_draw_pattern_view(&g_seq.patterns[0], 0, NO_QUEUED_PATTERN, -1);
+    display_draw_pattern_view(0, 0, NO_QUEUED_PATTERN, -1);
     CHECK(frame_hash() == GOLDEN_DRUM_IDLE);
     display_clear();
-    display_draw_pattern_view(&g_seq.patterns[0], 0, NO_QUEUED_PATTERN, 5);
+    display_draw_pattern_view(0, 0, NO_QUEUED_PATTERN, 5);
     CHECK(frame_hash() == GOLDEN_DRUM_HELD);
     // Not a roll: the old info lines and the grid are there, column 23 is text.
     CHECK(px(32, 20) || px(32, 25));
@@ -2270,10 +2270,10 @@ static void test_grid_tap_edits_selected_track_and_pattern(void) {
     g_seq.active_pattern[4] = 3;            // editor on A4 while A1 plays
     step_down(1u << 3);
     step_up(1u << 3);
-    CHECK(g_seq.patterns[3].steps[4][3].flags == STEP_FLAG_ACTIVE);
+    CHECK(clip_get_step(&g_seq.store, 3, 4, 3).flags == STEP_FLAG_ACTIVE);
     CHECK(STEP(4, 3).flags == 0);
     CHECK(STEP(0, 3).flags == 0);
-    CHECK(g_seq.patterns[3].steps[0][3].flags == 0);    // track 0 untouched
+    CHECK(clip_get_step(&g_seq.store, 3, 0, 3).flags == 0);    // track 0 untouched
 }
 
 static void test_grid_driver_long_press_event_does_not_toggle(void) {
@@ -2296,9 +2296,9 @@ static void test_grid_hold_edit_refreshes_the_edited_track_and_pattern(void) {
     step_down(1u << 0);
     turn(1, -10);                           // drum hit at velocity 90
     step_up(1u << 0);
-    CHECK(g_seq.patterns[3].steps[4][0].flags == STEP_FLAG_ACTIVE);
+    CHECK(clip_get_step(&g_seq.store, 3, 4, 0).flags == STEP_FLAG_ACTIVE);
     CHECK(STEP(4, 0).flags == 0);           // pattern 0 untouched
-    CHECK(g_seq.patterns[3].steps[0][0].flags == 0);    // track 0 untouched
+    CHECK(clip_get_step(&g_seq.store, 3, 0, 0).flags == 0);    // track 0 untouched
     transport_start();
     fake_midi_length = 0;
     timer_hw->alarm[0] = pulse_interval_us;
@@ -2373,24 +2373,24 @@ static void test_grid_panel_keys_during_a_hold_leave_the_tap(void) {
 
 static void test_grid_step_that_vanishes_without_a_release_ends_the_hold(void) {
     enter_pattern_view();
-    memcpy(patterns_before, g_seq.patterns, sizeof(patterns_before));
+    memcpy(&store_before, &g_seq.store, sizeof(store_before));
     step_down(1u << 4);
     step_buttons.held = 0;                  // driver took a new baseline: no release event
     ui_update();
     turn(0, 3);
     CHECK(ui.selected_track == 3);          // navigation is back
-    CHECK(memcmp(patterns_before, g_seq.patterns, sizeof(patterns_before)) == 0);
+    CHECK(memcmp(&store_before, &g_seq.store, sizeof(store_before)) == 0);
 }
 
 static void test_grid_step_held_without_a_press_event_never_joins(void) {
     enter_pattern_view();
-    memcpy(patterns_before, g_seq.patterns, sizeof(patterns_before));
+    memcpy(&store_before, &g_seq.store, sizeof(store_before));
     step_buttons.held = 1u << 4;            // appeared at a driver baseline: no press event
     ui_update();
     turn(0, 3);
     CHECK(ui.selected_track == 3);
     step_up(1u << 4);
-    CHECK(memcmp(patterns_before, g_seq.patterns, sizeof(patterns_before)) == 0);
+    CHECK(memcmp(&store_before, &g_seq.store, sizeof(store_before)) == 0);
 }
 
 // Packs the current frame into 1 bit per pixel rows, leftmost pixel in the
@@ -2425,19 +2425,18 @@ static void render_views(const char *path) {
     // A clip that shows what the roll can draw: notes, an accent, a slide, a
     // tie, a note out of the window (100), and steps beyond the length (12..15,
     // one of them on). The window runs 48..73.
-    pattern_t *clip = &g_seq.patterns[0];
-    pattern_set_step(clip, 0, 0, 60, 100, STEP_FLAG_ACTIVE);
-    pattern_set_step(clip, 0, 1, 64, 100, STEP_FLAG_ACTIVE | STEP_FLAG_ACCENT);
-    pattern_set_step(clip, 0, 2, 67, 100, STEP_FLAG_ACTIVE | STEP_FLAG_SLIDE);
-    pattern_set_step(clip, 0, 3, 72, 100, STEP_FLAG_ACTIVE);
-    pattern_set_step(clip, 0, 4, 55, 100, STEP_FLAG_ACTIVE | STEP_FLAG_TIE);
-    pattern_set_step(clip, 0, 5, 100, 100, STEP_FLAG_ACTIVE);
-    pattern_set_step(clip, 0, 6, 48, 100, STEP_FLAG_ACTIVE | STEP_FLAG_ACCENT | STEP_FLAG_SLIDE);
-    pattern_set_step(clip, 0, 7, 52, 100, STEP_FLAG_ACTIVE);
-    pattern_set_step(clip, 0, 9, 62, 100, STEP_FLAG_ACTIVE | STEP_FLAG_SLIDE | STEP_FLAG_TIE);
-    pattern_set_step(clip, 0, 10, 100, 100, STEP_FLAG_ACTIVE);
-    pattern_set_step(clip, 0, 13, 70, 100, STEP_FLAG_ACTIVE);
-    pattern_set_track_length(clip, 0, 12);
+    pattern_set_step(0, 0, 0, 60, 100, STEP_FLAG_ACTIVE);
+    pattern_set_step(0, 0, 1, 64, 100, STEP_FLAG_ACTIVE | STEP_FLAG_ACCENT);
+    pattern_set_step(0, 0, 2, 67, 100, STEP_FLAG_ACTIVE | STEP_FLAG_SLIDE);
+    pattern_set_step(0, 0, 3, 72, 100, STEP_FLAG_ACTIVE);
+    pattern_set_step(0, 0, 4, 55, 100, STEP_FLAG_ACTIVE | STEP_FLAG_TIE);
+    pattern_set_step(0, 0, 5, 100, 100, STEP_FLAG_ACTIVE);
+    pattern_set_step(0, 0, 6, 48, 100, STEP_FLAG_ACTIVE | STEP_FLAG_ACCENT | STEP_FLAG_SLIDE);
+    pattern_set_step(0, 0, 7, 52, 100, STEP_FLAG_ACTIVE);
+    pattern_set_step(0, 0, 9, 62, 100, STEP_FLAG_ACTIVE | STEP_FLAG_SLIDE | STEP_FLAG_TIE);
+    pattern_set_step(0, 0, 10, 100, 100, STEP_FLAG_ACTIVE);
+    pattern_set_step(0, 0, 13, 70, 100, STEP_FLAG_ACTIVE);
+    pattern_set_track_length(0, 0, 12);
     sequencer_refresh_track_playback(0, 0);
     transport_start();
     pulses(3 * PULSES_PER_STEP + 1);        // the playhead is on step 4
@@ -2476,13 +2475,13 @@ static void render_views(const char *path) {
 #define LANE_RC (KIT_LANES - 1)
 
 static void make_kit(uint8_t track) {
-    track_config_t config = g_seq.patterns[0].tracks[track];
+    track_config_t config = g_seq.store.locations[0].tracks[track];
     config.type = TRACK_TYPE_KIT;
     CHECK(seq_set_track_config(track, &config));
 }
 
 static uint8_t lane_at(uint8_t location, uint8_t track, uint8_t lane, uint8_t step) {
-    return kit_get(g_seq.patterns[location].kit_steps[track][step], lane);
+    return kit_get(clip_get_kit(&g_seq.store, location, track, step), lane);
 }
 
 static bool cell_has_clip(uint8_t track, uint8_t location) {
@@ -2508,7 +2507,7 @@ static void test_kit_step_cycles_on_release(void) {
     make_kit(1);
     focus_lane(1, 0, LANE_SD);
     step_t steps_before[STEPS_PER_BAR];
-    memcpy(steps_before, g_seq.patterns[0].steps[1], sizeof(steps_before));
+    memcpy(steps_before, clip_bar_steps(&g_seq.store, 0, 1, 0), sizeof(steps_before));
     const uint8_t expected[3] = {KIT_NOTE, KIT_ACCENT, KIT_OFF};
     uint8_t value = KIT_OFF;
     for (unsigned i = 0; i < 3; i++) {
@@ -2519,7 +2518,7 @@ static void test_kit_step_cycles_on_release(void) {
         CHECK(lane_at(0, 1, LANE_SD, 3) == value);
         CHECK(cell_has_clip(1, 0) == (value != KIT_OFF)); // refreshed for playback
     }
-    CHECK(memcmp(steps_before, g_seq.patterns[0].steps[1], sizeof(steps_before)) == 0);
+    CHECK(memcmp(steps_before, clip_bar_steps(&g_seq.store, 0, 1, 0), sizeof(steps_before)) == 0);
     CHECK(ui.mode == UI_SESSION);
 }
 
@@ -2549,15 +2548,15 @@ static void test_kit_ac_toggle_and_ch_clears_oh(void) {
 
 static void test_kit_step_beyond_length_does_nothing(void) {
     make_kit(1);
-    pattern_set_track_length(&g_seq.patterns[0], 1, 4);
+    pattern_set_track_length(0, 1, 4);
     sequencer_refresh_track_playback(1, 0);
     focus_lane(1, 0, LANE_SD);
-    memcpy(patterns_before, g_seq.patterns, sizeof(patterns_before));
+    memcpy(&store_before, &g_seq.store, sizeof(store_before));
     tap_step(5);
     press_step(5);
     long_step(5);
     release_step(5);
-    CHECK(memcmp(patterns_before, g_seq.patterns, sizeof(patterns_before)) == 0);
+    CHECK(memcmp(&store_before, &g_seq.store, sizeof(store_before)) == 0);
     CHECK(ui.mode == UI_SESSION);
 }
 
@@ -2566,23 +2565,23 @@ static void test_held_step_stays_on_its_lane(void) {
     focus_lane(1, 0, LANE_SD);
     uint32_t words[STEPS_PER_BAR];
     step_t steps_before[STEPS_PER_BAR];
-    memcpy(words, g_seq.patterns[0].kit_steps[1], sizeof(words));
-    memcpy(steps_before, g_seq.patterns[0].steps[1], sizeof(steps_before));
+    memcpy(words, clip_bar_kit(&g_seq.store, 0, 1, 0), sizeof(words));
+    memcpy(steps_before, clip_bar_steps(&g_seq.store, 0, 1, 0), sizeof(steps_before));
     press_step(2);                                      // made on SD
     deltas[0] = 1;
     ui_update();
     CHECK(session_get_focus().lane == LANE_LT);
     release_step(2);
     words[2] = kit_set(words[2], LANE_SD, KIT_NOTE);
-    CHECK(memcmp(words, g_seq.patterns[0].kit_steps[1], sizeof(words)) == 0);
-    CHECK(memcmp(steps_before, g_seq.patterns[0].steps[1], sizeof(steps_before)) == 0);
+    CHECK(memcmp(words, clip_bar_kit(&g_seq.store, 0, 1, 0), sizeof(words)) == 0);
+    CHECK(memcmp(steps_before, clip_bar_steps(&g_seq.store, 0, 1, 0), sizeof(steps_before)) == 0);
     session_focus_t f = session_get_focus();
     CHECK(f.track == 1 && f.location == 0 && f.lane == LANE_LT);
     // A long press made on SD fires on LT: the kit editor opens on SD and
     // changes nothing by itself.
     deltas[0] = -1;
     ui_update();
-    memcpy(patterns_before, g_seq.patterns, sizeof(patterns_before));
+    memcpy(&store_before, &g_seq.store, sizeof(store_before));
     press_step(6);
     deltas[0] = 1;
     ui_update();
@@ -2590,7 +2589,7 @@ static void test_held_step_stays_on_its_lane(void) {
     CHECK(ui.mode == UI_KIT_STEP_EDIT);
     CHECK(ui.edit_step == 6 && ui.kit_cursor == LANE_SD);
     release_step(6);
-    CHECK(memcmp(patterns_before, g_seq.patterns, sizeof(patterns_before)) == 0);
+    CHECK(memcmp(&store_before, &g_seq.store, sizeof(store_before)) == 0);
     press_encoder(1, BTN_PRESS);
     CHECK(ui.mode == UI_SESSION && session_get_focus().lane == LANE_LT);
     // Made on the kit's SD, released on track 2: still the kit's SD.
@@ -2603,8 +2602,8 @@ static void test_held_step_stays_on_its_lane(void) {
     CHECK(session_get_focus().track == 2);
     release_step(9);
     CHECK(lane_at(0, 1, LANE_SD, 9) == KIT_NOTE);
-    CHECK(!(g_seq.patterns[0].steps[2][9].flags & STEP_FLAG_ACTIVE));
-    CHECK(!(g_seq.patterns[0].steps[1][9].flags & STEP_FLAG_ACTIVE));
+    CHECK(!(clip_get_step(&g_seq.store, 0, 2, 9).flags & STEP_FLAG_ACTIVE));
+    CHECK(!(clip_get_step(&g_seq.store, 0, 1, 9).flags & STEP_FLAG_ACTIVE));
 }
 
 static void test_eight_detents_move_eight_stops(void) {
@@ -2629,7 +2628,7 @@ static void test_pattern_view_on_kit_edits_lane(void) {
     press_encoder(0, BTN_PRESS);
     CHECK(ui.mode == UI_PATTERN_VIEW && ui.selected_track == 1);
     step_t steps_before[STEPS_PER_BAR];
-    memcpy(steps_before, g_seq.patterns[0].steps[1], sizeof(steps_before));
+    memcpy(steps_before, clip_bar_steps(&g_seq.store, 0, 1, 0), sizeof(steps_before));
     press_step(4);
     CHECK(lane_at(0, 1, LANE_SD, 4) == KIT_OFF);        // acts on release
     release_step(4);
@@ -2637,7 +2636,7 @@ static void test_pattern_view_on_kit_edits_lane(void) {
     CHECK(cell_has_clip(1, 0));
     tap_step(4);
     CHECK(lane_at(0, 1, LANE_SD, 4) == KIT_ACCENT);
-    CHECK(memcmp(steps_before, g_seq.patterns[0].steps[1], sizeof(steps_before)) == 0);
+    CHECK(memcmp(steps_before, clip_bar_steps(&g_seq.store, 0, 1, 0), sizeof(steps_before)) == 0);
     deltas[0] = 1;
     ui_update();
     CHECK(ui.selected_track == 1 && session_kit_lane(1) == LANE_LT);
@@ -2653,7 +2652,7 @@ static void test_pattern_view_on_kit_edits_lane(void) {
     release_step(5);
     CHECK(lane_at(0, 1, LANE_LT, 5) == KIT_NOTE);
     CHECK(lane_at(0, 1, LANE_MT, 5) == KIT_OFF);
-    memcpy(patterns_before, g_seq.patterns, sizeof(patterns_before));
+    memcpy(&store_before, &g_seq.store, sizeof(store_before));
     press_step(7);
     long_step(7);
     CHECK(ui.mode == UI_KIT_STEP_EDIT);
@@ -2661,30 +2660,31 @@ static void test_pattern_view_on_kit_edits_lane(void) {
     release_step(7);
     press_encoder(1, BTN_PRESS);
     CHECK(ui.mode == UI_PATTERN_VIEW);
-    CHECK(memcmp(patterns_before, g_seq.patterns, sizeof(patterns_before)) == 0);
+    CHECK(memcmp(&store_before, &g_seq.store, sizeof(store_before)) == 0);
     // Beyond the length nothing; a press released on another screen nothing.
-    pattern_set_track_length(&g_seq.patterns[0], 1, 8);
+    pattern_set_track_length(0, 1, 8);
     sequencer_refresh_track_playback(1, 0);
-    memcpy(patterns_before, g_seq.patterns, sizeof(patterns_before));
+    memcpy(&store_before, &g_seq.store, sizeof(store_before));
     tap_step(10);
     press_step(2);
     press_encoder(0, BTN_LONG_PRESS);
     CHECK(ui.mode == UI_SESSION);
     release_step(2);
-    CHECK(memcmp(patterns_before, g_seq.patterns, sizeof(patterns_before)) == 0);
-    CHECK(memcmp(steps_before, g_seq.patterns[0].steps[1], sizeof(steps_before)) == 0);
+    CHECK(memcmp(&store_before, &g_seq.store, sizeof(store_before)) == 0);
+    CHECK(memcmp(steps_before, clip_bar_steps(&g_seq.store, 0, 1, 0), sizeof(steps_before)) == 0);
 }
 
 static void test_step_leds_show_focused_lane(void) {
     make_kit(1);
-    uint32_t *words = g_seq.patterns[0].kit_steps[1];
+    uint32_t words[STEPS_PER_BAR] = {0};
     words[0] = kit_set(words[0], LANE_SD, KIT_NOTE);
     words[3] = kit_set(words[3], LANE_SD, KIT_ACCENT);
     words[5] = kit_set(words[5], LANE_SD, KIT_FLAM);
     words[6] = kit_set(words[6], LANE_LT, KIT_NOTE);
     words[12] = kit_set(words[12], LANE_SD, KIT_NOTE);  // beyond the length
-    pattern_set_step(&g_seq.patterns[0], 1, 1, 60, 100, STEP_FLAG_ACTIVE); // step_t: not shown
-    pattern_set_track_length(&g_seq.patterns[0], 1, 8);
+    pattern_set_step(0, 1, 1, 60, 100, STEP_FLAG_ACTIVE); // step_t: not shown
+    pattern_set_track_length(0, 1, 8);
+    CHECK(clip_set_bar(&g_seq.store, 0, 1, CLIP_KIT, 0, words));
     sequencer_refresh_track_playback(1, 0);
     const uint16_t sd_mask = (1u << 0) | (1u << 3) | (1u << 5);
     focus_lane(1, 0, LANE_SD);
@@ -2705,12 +2705,12 @@ static void test_step_leds_show_focused_lane(void) {
 }
 
 static void test_mixed_type_track_uses_cell_type(void) {
-    g_seq.patterns[31].tracks[1].type = TRACK_TYPE_KIT; // SYNTH in location 0
+    g_seq.store.locations[31].tracks[1].type = TRACK_TYPE_KIT; // SYNTH in location 0
     sequencer_refresh_track_playback(1, 31);
     panel(PANEL_PAD, 1, 0);
     tap_step(3);
-    CHECK(g_seq.patterns[0].steps[1][3].flags & STEP_FLAG_ACTIVE);
-    CHECK(g_seq.patterns[0].kit_steps[1][3] == 0);
+    CHECK(clip_get_step(&g_seq.store, 0, 1, 3).flags & STEP_FLAG_ACTIVE);
+    CHECK(clip_get_kit(&g_seq.store, 0, 1, 3) == 0);
     deltas[0] = 1;                                      // one stop
     ui_update();
     CHECK(session_get_focus().track == 2);
@@ -2721,7 +2721,7 @@ static void test_mixed_type_track_uses_cell_type(void) {
     CHECK(f.track == 1 && f.location == 31 && f.lane == KIT_LANE_BD);
     tap_step(3);
     CHECK(lane_at(31, 1, KIT_LANE_BD, 3) == KIT_NOTE);
-    CHECK(!(g_seq.patterns[31].steps[1][3].flags & STEP_FLAG_ACTIVE));
+    CHECK(!(clip_get_step(&g_seq.store, 31, 1, 3).flags & STEP_FLAG_ACTIVE));
     deltas[0] = 1;
     ui_update();
     f = session_get_focus();
@@ -2732,7 +2732,7 @@ static bool kit_steps_untouched(void) {
     for (uint8_t p = 0; p < MAX_PATTERNS; p++) {
         for (uint8_t t = 0; t < KIT_TRACK_SLOTS; t++) {
             for (uint8_t s = 0; s < STEPS_PER_BAR; s++) {
-                if (g_seq.patterns[p].kit_steps[t][s]) return false;
+                if (clip_get_kit(&g_seq.store, p, t, s)) return false;
             }
         }
     }
@@ -2743,17 +2743,17 @@ static void test_synth_cell_unchanged(void) {
     make_kit(2);
     panel(PANEL_PAD, 1, 0);
     press_step(3);
-    CHECK(!(g_seq.patterns[0].steps[1][3].flags & STEP_FLAG_ACTIVE)); // on release
+    CHECK(!(clip_get_step(&g_seq.store, 0, 1, 3).flags & STEP_FLAG_ACTIVE)); // on release
     release_step(3);
-    CHECK(g_seq.patterns[0].steps[1][3].flags & STEP_FLAG_ACTIVE);
+    CHECK(clip_get_step(&g_seq.store, 0, 1, 3).flags & STEP_FLAG_ACTIVE);
     ui_render();
     CHECK(led_mask == (1u << 3));
     press_encoder(0, BTN_PRESS);
     CHECK(ui.mode == UI_PATTERN_VIEW && ui.selected_track == 1);
     press_step(5);                          // hold-step editing: a tap toggles
-    CHECK(!(g_seq.patterns[0].steps[1][5].flags & STEP_FLAG_ACTIVE)); // on release
+    CHECK(!(clip_get_step(&g_seq.store, 0, 1, 5).flags & STEP_FLAG_ACTIVE)); // on release
     release_step(5);
-    CHECK(g_seq.patterns[0].steps[1][5].flags & STEP_FLAG_ACTIVE);
+    CHECK(clip_get_step(&g_seq.store, 0, 1, 5).flags & STEP_FLAG_ACTIVE);
     CHECK(led_mask == ((1u << 3) | (1u << 5)));
     CHECK(kit_steps_untouched());
 }
@@ -2772,11 +2772,11 @@ static void turn_track(int8_t detents) {
 
 static void test_long_press_on_kit_lane_opens_kit_editor(void) {
     make_kit(1);
-    pattern_set_track_length(&g_seq.patterns[0], 1, 8);
+    pattern_set_track_length(0, 1, 8);
     sequencer_refresh_track_playback(1, 0);
     focus_lane(1, 0, LANE_SD);
     step_t steps_before[STEPS_PER_BAR];
-    memcpy(steps_before, g_seq.patterns[0].steps[1], sizeof(steps_before));
+    memcpy(steps_before, clip_bar_steps(&g_seq.store, 0, 1, 0), sizeof(steps_before));
     press_step(5);
     long_step(5);
     CHECK(ui.mode == UI_KIT_STEP_EDIT);
@@ -2842,7 +2842,7 @@ static void test_long_press_on_kit_lane_opens_kit_editor(void) {
 
     press_encoder(1, BTN_PRESS);
     CHECK(ui.mode == UI_SESSION);
-    CHECK(memcmp(steps_before, g_seq.patterns[0].steps[1], sizeof(steps_before)) == 0);
+    CHECK(memcmp(steps_before, clip_bar_steps(&g_seq.store, 0, 1, 0), sizeof(steps_before)) == 0);
 }
 
 static void test_pattern_view_track_press_on_kit_opens_kit_editor(void) {
@@ -2856,7 +2856,7 @@ static void test_pattern_view_track_press_on_kit_opens_kit_editor(void) {
     CHECK(ui.edit_step == 0 && ui.kit_cursor == LANE_LT);
     turn_value(1);
     CHECK(lane_at(0, 1, LANE_LT, 0) == KIT_NOTE);
-    CHECK(!(g_seq.patterns[0].steps[1][0].flags & STEP_FLAG_ACTIVE));
+    CHECK(!(clip_get_step(&g_seq.store, 0, 1, 0).flags & STEP_FLAG_ACTIVE));
     press_encoder(1, BTN_PRESS);
     CHECK(ui.mode == UI_PATTERN_VIEW);
     // The note editor still opens on a SYNTH cell.
@@ -2896,13 +2896,13 @@ static void open_track_config(uint8_t track) {
 
 static bool type_everywhere(uint8_t track, track_type_t type) {
     for (uint8_t p = 0; p < MAX_PATTERNS; p++) {
-        if (g_seq.patterns[p].tracks[track].type != type) return false;
+        if (g_seq.store.locations[p].tracks[track].type != type) return false;
     }
     return true;
 }
 
 static void test_track_config_kit_params(void) {
-    track_config_t before = g_seq.patterns[0].tracks[1];
+    track_config_t before = g_seq.store.locations[0].tracks[1];
     kit_config_t defaults;
     kit_config_defaults(&defaults);
     open_track_config(1);
@@ -2917,8 +2917,8 @@ static void test_track_config_kit_params(void) {
     turn_track(1);                                      // GATE
     turn_value(-100);
     for (uint8_t p = 0; p < MAX_PATTERNS; p++) {
-        CHECK(g_seq.patterns[p].tracks[1].midi_channel == before.midi_channel + 3);
-        CHECK(g_seq.patterns[p].tracks[1].gate_length_pct == 10);
+        CHECK(g_seq.store.locations[p].tracks[1].midi_channel == before.midi_channel + 3);
+        CHECK(g_seq.store.locations[p].tracks[1].gate_length_pct == 10);
     }
     turn_track(1);                                      // FLAM
     turn_value(-20);
@@ -2956,7 +2956,7 @@ static void test_track_config_kit_params(void) {
     }
     CHECK(g_seq.kit_config[1].note[KIT_VOICES - 1] == defaults.note[KIT_VOICES - 1] + 2);
     for (uint8_t p = 0; p < MAX_PATTERNS; p++) {
-        const track_config_t *tc = &g_seq.patterns[p].tracks[1];
+        const track_config_t *tc = &g_seq.store.locations[p].tracks[1];
         CHECK(tc->type == TRACK_TYPE_KIT);
         CHECK(tc->output_mode == before.output_mode && tc->cv_channel == before.cv_channel);
         CHECK(tc->drum_note == before.drum_note);
@@ -3016,10 +3016,11 @@ static bool frames_differ(frame_t a, frame_t b) {
 static void test_render_kit_session_screen(void) {
     static frame_t sd, ch;
     make_kit(1);
-    uint32_t *words = g_seq.patterns[0].kit_steps[1];
+    uint32_t words[STEPS_PER_BAR] = {0};
     words[0] = kit_set(words[0], LANE_SD, KIT_NOTE);
     words[4] = kit_set(words[4], LANE_SD, KIT_FLAM);
     words[2] = kit_set(words[2], KIT_LANE_CH, KIT_ACCENT);
+    CHECK(clip_set_bar(&g_seq.store, 0, 1, CLIP_KIT, 0, words));
     sequencer_refresh_track_playback(1, 0);
     focus_lane(1, 0, LANE_SD);
     render_frame(sd);
@@ -3031,7 +3032,7 @@ static void test_render_kit_session_screen(void) {
 
     // Playing, length 5: one bar apart the global bar step is the same and the
     // kit's playhead is not; only the strip changes.
-    pattern_set_track_length(&g_seq.patterns[0], 1, 5);
+    pattern_set_track_length(0, 1, 5);
     sequencer_refresh_track_playback(1, 0);
     transport_start();
     pulses(PULSES_PER_STEP + 1);
@@ -3277,16 +3278,16 @@ static void test_slow_click_moves_tempo_and_patterns_by_one(void) {
 static void test_slow_click_moves_kit_config_by_one(void) {
     make_kit(2);
     open_track_config(2);
-    track_config_t before = g_seq.patterns[0].tracks[2];
+    track_config_t before = g_seq.store.locations[0].tracks[2];
     kit_config_t kit = g_seq.kit_config[2];
     click(0, KIT_PARAM_CHANNEL);
     click(1, 1);
     for (uint8_t p = 0; p < MAX_PATTERNS; p++) {
-        CHECK(g_seq.patterns[p].tracks[2].midi_channel == before.midi_channel + 1);
+        CHECK(g_seq.store.locations[p].tracks[2].midi_channel == before.midi_channel + 1);
     }
     click(0, KIT_PARAM_GATE - KIT_PARAM_CHANNEL);
     click(1, -1);
-    CHECK(g_seq.patterns[5].tracks[2].gate_length_pct == before.gate_length_pct - 1);
+    CHECK(g_seq.store.locations[5].tracks[2].gate_length_pct == before.gate_length_pct - 1);
     click(0, KIT_PARAM_FLAM - KIT_PARAM_GATE);
     click(1, -1);
     CHECK(g_seq.kit_config[2].flam_pulses == kit.flam_pulses - 1);
@@ -3302,35 +3303,36 @@ static void test_slow_click_moves_kit_config_by_one(void) {
 
 static void test_slow_click_moves_synth_and_drum_config_by_one(void) {
     open_track_config(0);                               // a SYNTH track
-    track_config_t before = g_seq.patterns[0].tracks[0];
+    track_config_t before = g_seq.store.locations[0].tracks[0];
     click(0, TRACK_PARAM_CHANNEL);
     click(1, 1);
-    CHECK(g_seq.patterns[9].tracks[0].midi_channel == before.midi_channel + 1);
+    CHECK(g_seq.store.locations[9].tracks[0].midi_channel == before.midi_channel + 1);
     click(0, TRACK_PARAM_OUTPUT - TRACK_PARAM_CHANNEL);
     click(1, 1);
-    CHECK(g_seq.patterns[9].tracks[0].output_mode == (before.output_mode + 1) % 3);
+    CHECK(g_seq.store.locations[9].tracks[0].output_mode == (before.output_mode + 1) % 3);
     click(1, -1);
-    CHECK(g_seq.patterns[9].tracks[0].output_mode == before.output_mode);
+    CHECK(g_seq.store.locations[9].tracks[0].output_mode == before.output_mode);
     click(0, TRACK_PARAM_GATE - TRACK_PARAM_OUTPUT);
     click(1, 1);
-    CHECK(g_seq.patterns[9].tracks[0].gate_length_pct == before.gate_length_pct + 1);
+    CHECK(g_seq.store.locations[9].tracks[0].gate_length_pct == before.gate_length_pct + 1);
     for (unsigned i = 0; i < 4; i++) press_encoder(0, BTN_PRESS);
     CHECK(ui.config_track == 4 && ui.config_param == 0);
     CHECK(type_everywhere(4, TRACK_TYPE_DRUM));
-    uint8_t note = g_seq.patterns[0].tracks[4].drum_note;
+    uint8_t note = g_seq.store.locations[0].tracks[4].drum_note;
     click(0, TRACK_PARAM_NOTE);
     click(1, -1);
-    CHECK(g_seq.patterns[9].tracks[4].drum_note == note - 1);
+    CHECK(g_seq.store.locations[9].tracks[4].drum_note == note - 1);
 }
 
 static void test_slow_click_moves_note_editor_and_song_by_one(void) {
     open_editor_from_session();
     CHECK(ui.mode == UI_STEP_EDIT);
-    const step_t *st = &g_seq.patterns[3].steps[2][4];
-    uint8_t note = st->note, velocity = st->velocity;
+    step_t st = clip_get_step(&g_seq.store, 3, 2, 4);
+    uint8_t note = st.note, velocity = st.velocity;
     click(0, 1);
     click(1, 1);
-    CHECK(st->note == note + 1 && st->velocity == velocity + 1);
+    st = clip_get_step(&g_seq.store, 3, 2, 4);
+    CHECK(st.note == note + 1 && st.velocity == velocity + 1);
     press_encoder(1, BTN_PRESS);
     CHECK(ui.mode == UI_SESSION);
 
@@ -3397,9 +3399,9 @@ static void test_fast_clicks_accelerate_numbers_only(void) {
     fast_clicks(1, 1);
     CHECK(type_everywhere(1, TRACK_TYPE_SYNTH));
     fast_clicks(0, TRACK_PARAM_OUTPUT);                 // OUTPUT: one mode per click
-    uint8_t mode = g_seq.patterns[0].tracks[1].output_mode;
+    uint8_t mode = g_seq.store.locations[0].tracks[1].output_mode;
     fast_clicks(1, 5);
-    CHECK(g_seq.patterns[0].tracks[1].output_mode == (mode + 5) % 3);
+    CHECK(g_seq.store.locations[0].tracks[1].output_mode == (mode + 5) % 3);
 
     press_encoder(1, BTN_PRESS);
     CHECK(ui.mode == UI_PATTERN_SELECT);
@@ -3412,10 +3414,10 @@ static void test_fast_clicks_accelerate_numbers_only(void) {
 
 static void test_fast_clicks_in_editors(void) {
     open_editor_from_session();
-    const step_t *st = &g_seq.patterns[3].steps[2][4];
     fast_clicks(0, 9);                                  // 1+1+1+1+4+4+4+8+8
     fast_clicks(1, 7);                                  // 1+1+1+1+4+4+4
-    CHECK(st->note == 32 && st->velocity == 16);
+    const step_t st = clip_get_step(&g_seq.store, 3, 2, 4);
+    CHECK(st.note == 32 && st.velocity == 16);
     press_encoder(1, BTN_PRESS);
 
     // The kit step editor: one value step per click.
@@ -3448,11 +3450,14 @@ static void test_fast_clicks_in_editors(void) {
 
 // ─── Hold-step editing beside kits ─────────────────────────────
 
-// No step_t of any location differs from patterns_before.
+// No step_t of any location differs from store_before.
 static bool step_data_untouched(void) {
     for (uint8_t p = 0; p < MAX_PATTERNS; p++) {
-        if (memcmp(patterns_before[p].steps, g_seq.patterns[p].steps,
-                   sizeof(g_seq.patterns[p].steps)) != 0) return false;
+        for (uint8_t t = 0; t < NUM_TRACKS; t++) {
+            if (clip_bar_mask(&store_before, p, t, CLIP_NOTES) != clip_bar_mask(&g_seq.store, p, t, CLIP_NOTES) ||
+                memcmp(clip_bar_steps(&store_before, p, t, 0), clip_bar_steps(&g_seq.store, p, t, 0),
+                       sizeof(step_t) * STEPS_PER_BAR) != 0) return false;
+        }
     }
     return true;
 }
@@ -3490,7 +3495,7 @@ static void test_kit_hold_in_pattern_view_takes_no_encoder(void) {
     focus_lane(1, 0, LANE_SD);
     press_encoder(0, BTN_PRESS);
     CHECK(ui.mode == UI_PATTERN_VIEW && ui.selected_track == 1);
-    memcpy(patterns_before, g_seq.patterns, sizeof(patterns_before));
+    memcpy(&store_before, &g_seq.store, sizeof(store_before));
     float bpm = g_seq.transport.bpm;
     step_down(1u << 4);
     click(1, 1);
@@ -3518,7 +3523,7 @@ static void test_pattern_view_switch_between_synth_and_kit_with_a_step_held(void
     focus_lane(1, 0, LANE_SD);
     press_encoder(0, BTN_PRESS);
     CHECK(ui.mode == UI_PATTERN_VIEW && ui.selected_track == 1);
-    memcpy(patterns_before, g_seq.patterns, sizeof(patterns_before));
+    memcpy(&store_before, &g_seq.store, sizeof(store_before));
 
     // A kit step held while TRACK walks onto track 3, a SYNTH: the press stays
     // bound to SD, and nothing holds the encoders on track 3.
@@ -3571,7 +3576,7 @@ static void test_drop_step_gestures_forgets_kit_presses_and_holds(void) {
     make_kit(1);
     focus_lane(1, 0, LANE_SD);
     press_encoder(0, BTN_PRESS);
-    memcpy(patterns_before, g_seq.patterns, sizeof(patterns_before));
+    memcpy(&store_before, &g_seq.store, sizeof(store_before));
     step_down(1u << 3);                     // bound to the kit's SD
     click(0, KIT_LANES - LANE_SD);          // SD..RC, then track 3
     CHECK(ui.selected_track == 2);
@@ -3588,7 +3593,7 @@ static void test_drop_step_gestures_forgets_kit_presses_and_holds(void) {
     held[0] = held[1] = false;
     ui_update();                            // unlatch
     step_up((1u << 3) | (1u << 9));
-    CHECK(memcmp(patterns_before, g_seq.patterns, sizeof(patterns_before)) == 0);
+    CHECK(memcmp(&store_before, &g_seq.store, sizeof(store_before)) == 0);
 }
 
 #define RUN(test) do { reset(); test(); printf("PASS %s\n", #test); } while (0)
@@ -3623,18 +3628,18 @@ static bool msg_equals(fake_midi_msg_t m, uint8_t status, uint8_t d1, uint8_t d2
 }
 
 static void set_channel_everywhere(uint8_t track, uint8_t channel) {
-    for (uint8_t p = 0; p < MAX_PATTERNS; p++) g_seq.patterns[p].tracks[track].midi_channel = channel;
+    for (uint8_t p = 0; p < MAX_PATTERNS; p++) g_seq.store.locations[p].tracks[track].midi_channel = channel;
 }
 
 static void test_midi_key_in_session_is_passed_through_and_becomes_the_last_note(void) {
-    memcpy(patterns_before, g_seq.patterns, sizeof(patterns_before));
+    memcpy(&store_before, &g_seq.store, sizeof(store_before));
     MIDI_UPDATE(KEY_ON, 65, 77);
     CHECK(count_channel_note_on(0, 65, 77) == 1);
     CHECK(fake_midi_length == 3);
     CHECK(ui.last_note[0] == 65);
     MIDI_UPDATE(KEY_OFF, 65, 0);
     CHECK(sent(KEY_OFF, 65) == 1);
-    CHECK(memcmp(patterns_before, g_seq.patterns, sizeof(patterns_before)) == 0);
+    CHECK(memcmp(&store_before, &g_seq.store, sizeof(store_before)) == 0);
     press_step(3);
     release_step(3);                        // a Session short press takes the last note
     CHECK(STEP(0, 3).flags == STEP_FLAG_ACTIVE);
@@ -3694,14 +3699,14 @@ static void test_midi_key_in_track_config_goes_to_the_configured_track(void) {
 }
 
 static void test_midi_key_in_session_uses_the_focused_cell(void) {
-    g_seq.patterns[3].tracks[2].midi_channel = 11;
+    g_seq.store.locations[3].tracks[2].midi_channel = 11;
     session_set_focus(2, 3);
     MIDI_UPDATE(KEY_ON, 70, 100);
     CHECK(count_channel_note_on(11, 70, 100) == 1);
     CHECK(fake_midi_length == 3);
     CHECK(ui.last_note[2] == 70);
     // The cell's own configuration decides: a kit there has no last note.
-    g_seq.patterns[3].tracks[2].type = TRACK_TYPE_KIT;
+    g_seq.store.locations[3].tracks[2].type = TRACK_TYPE_KIT;
     MIDI_UPDATE(KEY_ON, 72, 100);
     CHECK(count_channel_note_on(11, 72, 100) == 1);
     CHECK(ui.last_note[2] == 70);
@@ -3721,7 +3726,7 @@ static void test_midi_key_with_a_held_step_writes_note_and_velocity(void) {
 
 static void test_midi_key_with_two_held_steps_and_an_old_note(void) {
     enter_pattern_view();
-    pattern_set_step(&g_seq.patterns[0], 0, 5, 50, 20, STEP_FLAG_ACTIVE | STEP_FLAG_ACCENT);
+    pattern_set_step(0, 0, 5, 50, 20, STEP_FLAG_ACTIVE | STEP_FLAG_ACCENT);
     step_down(1u << 4);
     step_down(1u << 5);
     MIDI_UPDATE(KEY_ON, 71, 88);
@@ -3747,17 +3752,17 @@ static void test_midi_note_on_velocity_zero_writes_nothing(void) {
 
 static void test_midi_key_with_no_held_step_writes_nothing(void) {
     enter_pattern_view();
-    memcpy(patterns_before, g_seq.patterns, sizeof(patterns_before));
+    memcpy(&store_before, &g_seq.store, sizeof(store_before));
     MIDI_UPDATE(KEY_ON, 70, 90);
-    CHECK(memcmp(patterns_before, g_seq.patterns, sizeof(patterns_before)) == 0);
+    CHECK(memcmp(&store_before, &g_seq.store, sizeof(store_before)) == 0);
     CHECK(count_channel_note_on(0, 70, 90) == 1);
     CHECK(ui.last_note[0] == 70);
     // A step released earlier is no longer held either.
     step_down(1u << 2);
     step_up(1u << 2);
-    memcpy(patterns_before, g_seq.patterns, sizeof(patterns_before));
+    memcpy(&store_before, &g_seq.store, sizeof(store_before));
     MIDI_UPDATE(KEY_ON, 72, 90);
-    CHECK(memcmp(patterns_before, g_seq.patterns, sizeof(patterns_before)) == 0);
+    CHECK(memcmp(&store_before, &g_seq.store, sizeof(store_before)) == 0);
 }
 
 static void test_midi_key_and_step_press_in_one_update_do_not_write(void) {
@@ -3824,22 +3829,22 @@ static void test_midi_key_in_step_edit_writes_only_with_the_button_down(void) {
     CHECK(STEP(0, 0).flags == 0);           // not switched on
     CHECK(STEP(0, 0).note == 75 && STEP(0, 0).velocity == 66);
     CHECK(ui.last_note[0] == 75);
-    pattern_set_step(&g_seq.patterns[0], 0, 0, 60, 100, STEP_FLAG_ACTIVE | STEP_FLAG_SLIDE);
+    pattern_set_step(0, 0, 0, 60, 100, STEP_FLAG_ACTIVE | STEP_FLAG_SLIDE);
     MIDI_UPDATE(KEY_ON, 76, 67);
     CHECK(STEP(0, 0).flags == (STEP_FLAG_ACTIVE | STEP_FLAG_SLIDE));
     CHECK(STEP(0, 0).note == 76 && STEP(0, 0).velocity == 67);
     // Button up: nothing in the pattern changes, the key is passed through.
     step_buttons.held = 0;
-    memcpy(patterns_before, g_seq.patterns, sizeof(patterns_before));
+    memcpy(&store_before, &g_seq.store, sizeof(store_before));
     fake_midi_length = 0;
     MIDI_UPDATE(KEY_ON, 77, 68);
-    CHECK(memcmp(patterns_before, g_seq.patterns, sizeof(patterns_before)) == 0);
+    CHECK(memcmp(&store_before, &g_seq.store, sizeof(store_before)) == 0);
     CHECK(count_channel_note_on(0, 77, 68) == 1);
     CHECK(ui.last_note[0] == 77);
     // Another step's button down does not write to the edited step.
     step_buttons.held = 1u << 3;
     MIDI_UPDATE(KEY_ON, 78, 69);
-    CHECK(memcmp(patterns_before, g_seq.patterns, sizeof(patterns_before)) == 0);
+    CHECK(memcmp(&store_before, &g_seq.store, sizeof(store_before)) == 0);
 }
 
 static void test_midi_key_in_step_edit_pressed_in_the_same_update_does_not_write(void) {
@@ -3854,7 +3859,7 @@ static void test_midi_key_in_step_edit_on_a_drum_track_writes_velocity_only(void
     ui.selected_track = 4;
     press_encoder(0, BTN_PRESS);
     CHECK(ui.mode == UI_STEP_EDIT && ui.selected_track == 4);
-    pattern_set_step(&g_seq.patterns[0], 4, 0, 40, 100, STEP_FLAG_ACTIVE);
+    pattern_set_step(0, 4, 0, 40, 100, STEP_FLAG_ACTIVE);
     step_buttons.held = 1u << 0;
     MIDI_UPDATE(KEY_ON, 75, 66);
     CHECK(STEP(4, 0).note == 40 && STEP(4, 0).velocity == 66);
@@ -3862,22 +3867,22 @@ static void test_midi_key_in_step_edit_on_a_drum_track_writes_velocity_only(void
 }
 
 static void test_midi_key_on_a_kit_track_is_passed_through_and_writes_nothing(void) {
-    g_seq.patterns[0].tracks[1].type = TRACK_TYPE_KIT;
+    g_seq.store.locations[0].tracks[1].type = TRACK_TYPE_KIT;
     set_channel_everywhere(1, 7);
     session_set_focus(1, 0);
-    memcpy(patterns_before, g_seq.patterns, sizeof(patterns_before));
+    memcpy(&store_before, &g_seq.store, sizeof(store_before));
     MIDI_UPDATE(KEY_ON, 36, 110);
     CHECK(count_channel_note_on(7, 36, 110) == 1);
-    CHECK(memcmp(patterns_before, g_seq.patterns, sizeof(patterns_before)) == 0);
+    CHECK(memcmp(&store_before, &g_seq.store, sizeof(store_before)) == 0);
     CHECK(ui.last_note[1] == 60);
     // With a step held on the kit in the Pattern view.
     enter_pattern_view();
     ui.selected_track = 1;
     step_down(1u << 3);
-    memcpy(patterns_before, g_seq.patterns, sizeof(patterns_before));
+    memcpy(&store_before, &g_seq.store, sizeof(store_before));
     MIDI_UPDATE(KEY_ON, 38, 100);
     CHECK(count_channel_note_on(7, 38, 100) == 1);
-    CHECK(memcmp(patterns_before, g_seq.patterns, sizeof(patterns_before)) == 0);
+    CHECK(memcmp(&store_before, &g_seq.store, sizeof(store_before)) == 0);
     CHECK(ui.last_note[1] == 60);
 }
 
@@ -3898,7 +3903,7 @@ static void test_midi_write_while_playing_is_heard(void) {
 #define THRU_HALF ((MIDI_TX_QUEUE_SIZE - 1u) / 2u)
 
 static void test_midi_flood_never_overflows_the_queue(void) {
-    pattern_set_step(&g_seq.patterns[0], 1, 0, 60, 100, STEP_FLAG_ACTIVE);
+    pattern_set_step(0, 1, 0, 60, 100, STEP_FLAG_ACTIVE);
     sequencer_refresh_track_playback(1, 0);
     fake_uart_writable = false;             // a stuck output: nothing leaves
     // The first key queues 3 bytes, each repeat 6 (Off, On).
@@ -4163,7 +4168,7 @@ static void test_midi_control_change_and_clock_bytes_change_nothing(void) {
 static void keys_step_held(uint8_t step, uint8_t note) {
     set_channel_everywhere(0, KEY_CH);
     enter_pattern_view();
-    if (note) pattern_set_step(&g_seq.patterns[0], 0, step, note, 100, STEP_FLAG_ACTIVE);
+    if (note) pattern_set_step(0, 0, step, note, 100, STEP_FLAG_ACTIVE);
     step_down(1u << step);
     fake_midi_length = 0;
 }
@@ -4195,7 +4200,7 @@ static void test_pad_key_writes_the_held_step_and_sounds(void) {
 
 static void test_pad_key_keeps_the_steps_velocity(void) {
     keys_step_held(2, 0);
-    pattern_set_step(&g_seq.patterns[0], 0, 2, 50, 64, STEP_FLAG_ACTIVE);   // base 36
+    pattern_set_step(0, 0, 2, 50, 64, STEP_FLAG_ACTIVE);   // base 36
     hold_pad(0, 7);
     CHECK(STEP(0, 2).note == 36 && STEP(0, 2).velocity == 64);
     CHECK(count_channel_note_on(KEY_CH, 36, 100) == 1);
@@ -4205,7 +4210,7 @@ static void test_pad_key_keeps_the_steps_velocity(void) {
 // switches it on.
 static void test_pad_key_switches_a_step_on_with_its_stored_velocity(void) {
     keys_step_held(2, 0);
-    pattern_set_step(&g_seq.patterns[0], 0, 2, 50, 64, 0);                  // off; base 36
+    pattern_set_step(0, 0, 2, 50, 64, 0);                  // off; base 36
     hold_pad(0, 7);
     CHECK(STEP(0, 2).flags & STEP_FLAG_ACTIVE);
     CHECK(STEP(0, 2).note == 36 && STEP(0, 2).velocity == 64);
@@ -4279,7 +4284,7 @@ static void test_pad_key_window_of_an_empty_step_and_its_clamps(void) {
     let_go_pad(0, 7);
     step_up(1u << 2);
     // Notes 0 to 11 clamp the window at 0.
-    pattern_set_step(&g_seq.patterns[0], 0, 3, 5, 100, STEP_FLAG_ACTIVE);
+    pattern_set_step(0, 0, 3, 5, 100, STEP_FLAG_ACTIVE);
     step_down(1u << 3);
     hold_pad(0, 7);
     CHECK(STEP(0, 3).note == 0);
@@ -4290,7 +4295,7 @@ static void test_pad_key_window_of_an_empty_step_and_its_clamps(void) {
     let_go_pad(7, 1);
     step_up(1u << 3);
     // Notes from 108 clamp it at 72: the top right pad is 120.
-    pattern_set_step(&g_seq.patterns[0], 0, 4, 127, 100, STEP_FLAG_ACTIVE);
+    pattern_set_step(0, 0, 4, 127, 100, STEP_FLAG_ACTIVE);
     step_down(1u << 4);
     hold_pad(7, 1);
     CHECK(STEP(0, 4).note == 120);
@@ -4302,12 +4307,12 @@ static void test_pad_key_window_of_an_empty_step_and_its_clamps(void) {
 static void test_pad_without_a_note_does_nothing(void) {
     keys_step_held(2, 57);
     transport_snapshot_t before = transport_now();
-    memcpy(patterns_before, g_seq.patterns, sizeof(patterns_before));
+    memcpy(&store_before, &g_seq.store, sizeof(store_before));
     hold_pad(0, 6);                         // black row, column 0
     hold_pad(3, 4);
     hold_pad(7, 0);
     CHECK(fake_midi_length == 0);
-    CHECK(memcmp(patterns_before, g_seq.patterns, sizeof(patterns_before)) == 0);
+    CHECK(memcmp(&store_before, &g_seq.store, sizeof(store_before)) == 0);
     transport_snapshot_t after = transport_now();
     CHECK(same_transport(&before, &after));
     CHECK(ui.pad_key[0][6] == 0 && ui.pad_seen[0] == 0 && ui.pad_seen[3] == 0);
@@ -4404,8 +4409,8 @@ static void test_pad_pressed_as_a_launcher_stays_a_launcher_after_a_step_is_held
     CHECK(key_offs(ui.last_note[0]) == 1);
     // Still a source: held long enough, the next pad of its column copies.
     fill_source_clip(1);
-    g_seq.patterns[1].steps[2][3] = g_seq.patterns[1].steps[0][3];
-    pattern_set_step(&g_seq.patterns[1], 2, 5, 61, 80, STEP_FLAG_ACTIVE);
+    clip_set_step(&g_seq.store, 1, 2, 3, clip_get_step(&g_seq.store, 1, 0, 3));
+    pattern_set_step(1, 2, 5, 61, 80, STEP_FLAG_ACTIVE);
     sleep_ms(PAD_COPY_HOLD_MS);
     hold_pad(2, 4);
     CHECK(clip_equals(1, 4, 2));
@@ -4623,8 +4628,8 @@ static void key_press_ends_the_launcher_hold_of(uint8_t track) {
     uint8_t column = track % PANEL_TRACKS;
     enter_pattern_view();
     ui.selected_track = track;
-    pattern_set_step(&g_seq.patterns[7], track, 3, 71, 100, STEP_FLAG_ACTIVE);
-    pattern_set_step(&g_seq.patterns[3], track, 3, 99, 100, STEP_FLAG_ACTIVE);
+    pattern_set_step(7, track, 3, 71, 100, STEP_FLAG_ACTIVE);
+    pattern_set_step(3, track, 3, 99, 100, STEP_FLAG_ACTIVE);
     hold_pad(column, 7);                    // a launcher press: a copy source
     CHECK(ui.pad_seen[track] == (1u << 7));
     step_down(1u << 2);
@@ -4634,7 +4639,7 @@ static void key_press_ends_the_launcher_hold_of(uint8_t track) {
     step_up(1u << 2);
     sleep_ms(PAD_COPY_HOLD_MS);
     hold_pad(column, 3);
-    CHECK(g_seq.patterns[3].steps[track][3].note == 99);    // not copied over
+    CHECK(clip_get_step(&g_seq.store, 3, track, 3).note == 99);    // not copied over
     CHECK(transport_now().current[track] == 3);             // an ordinary launch
 }
 
@@ -5271,9 +5276,9 @@ static void test_mute_group_immediate_mode(void) {
 
 static void test_mute_group_unmutes_stored_mute(void) {
     // Track 1 is muted by a mute stored where it plays and in another slot.
-    pattern_set_step(&g_seq.patterns[0], 1, 0, 64, 100, STEP_FLAG_ACTIVE);
-    g_seq.patterns[0].tracks[1].muted = true;
-    g_seq.patterns[5].tracks[1].muted = true;
+    pattern_set_step(0, 1, 0, 64, 100, STEP_FLAG_ACTIVE);
+    g_seq.store.locations[0].tracks[1].muted = true;
+    g_seq.store.locations[5].tracks[1].muted = true;
     sequencer_refresh_track_playback(1, 0);
     sequencer_refresh_track_playback(1, 5);
     play_under_bar();
@@ -5290,12 +5295,12 @@ static void test_mute_group_unmutes_stored_mute(void) {
     CHECK(g_seq.track_mutes == 0x01 && g_seq.mute_pending == 0);
     CHECK(seq_get_track_mutes() == 0x01);
     CHECK(count_channel_note_on(1, 64, 100) == 1);
-    for (uint8_t p = 0; p < MAX_PATTERNS; p++) CHECK(!g_seq.patterns[p].tracks[1].muted);
+    for (uint8_t p = 0; p < MAX_PATTERNS; p++) CHECK(!g_seq.store.locations[p].tracks[1].muted);
 
     // A held key whose change was an unmute: its withdrawn target (audible) is
     // the one applied.
     reset();
-    g_seq.patterns[0].tracks[0].muted = true;
+    g_seq.store.locations[0].tracks[0].muted = true;
     sequencer_refresh_track_playback(0, 0);
     play_under_bar();
     mute_down(0);
@@ -5316,11 +5321,11 @@ static void test_mute_group_unmutes_stored_mute(void) {
 // it does not play. With the held key 0's withdrawn change all three land on the
 // bar's pulse; the release clears track 1's stored mutes and leaves track 2's.
 static void test_mute_group_unmutes_stored_and_mutes_audible_together(void) {
-    pattern_set_step(&g_seq.patterns[0], 1, 0, 64, 100, STEP_FLAG_ACTIVE);
-    pattern_set_step(&g_seq.patterns[0], 2, 0, 65, 100, STEP_FLAG_ACTIVE);
-    g_seq.patterns[0].tracks[1].muted = true;
-    g_seq.patterns[5].tracks[1].muted = true;
-    g_seq.patterns[7].tracks[2].muted = true;
+    pattern_set_step(0, 1, 0, 64, 100, STEP_FLAG_ACTIVE);
+    pattern_set_step(0, 2, 0, 65, 100, STEP_FLAG_ACTIVE);
+    g_seq.store.locations[0].tracks[1].muted = true;
+    g_seq.store.locations[5].tracks[1].muted = true;
+    g_seq.store.locations[7].tracks[2].muted = true;
     sequencer_refresh_track_playback(1, 0);
     sequencer_refresh_track_playback(1, 5);
     sequencer_refresh_track_playback(2, 0);
@@ -5335,12 +5340,12 @@ static void test_mute_group_unmutes_stored_and_mutes_audible_together(void) {
     mute_up(2);
     CHECK(white_mutes() == 0x07);
     CHECK(g_seq.mute_pending == 0 && g_seq.track_mutes == 0);
-    CHECK(g_seq.patterns[0].tracks[1].muted && g_seq.patterns[5].tracks[1].muted);
+    CHECK(g_seq.store.locations[0].tracks[1].muted && g_seq.store.locations[5].tracks[1].muted);
     mute_up(0);
     CHECK(g_seq.mute_pending == 0x07 && (g_seq.mute_target & 0x07) == 0x05);
     CHECK(g_seq.track_mutes == 0x02);       // 1 is silent by its live bit until the bar
-    for (uint8_t p = 0; p < MAX_PATTERNS; p++) CHECK(!g_seq.patterns[p].tracks[1].muted);
-    for (uint8_t p = 0; p < MAX_PATTERNS; p++) CHECK(g_seq.patterns[p].tracks[2].muted == (p == 7));
+    for (uint8_t p = 0; p < MAX_PATTERNS; p++) CHECK(!g_seq.store.locations[p].tracks[1].muted);
+    for (uint8_t p = 0; p < MAX_PATTERNS; p++) CHECK(g_seq.store.locations[p].tracks[2].muted == (p == 7));
     run_to_bar();
     CHECK(g_seq.track_mutes == 0x02 && g_seq.mute_pending == 0x07);
     fake_midi_length = 0;
@@ -5349,7 +5354,7 @@ static void test_mute_group_unmutes_stored_and_mutes_audible_together(void) {
     CHECK(seq_get_track_mutes() == 0x05);
     CHECK(count_channel_note_on(1, 64, 100) == 1);      // 1's downbeat plays
     CHECK(count_channel_note_on(2, 65, 100) == 0);      // 2's does not
-    CHECK(g_seq.patterns[7].tracks[2].muted);
+    CHECK(g_seq.store.locations[7].tracks[2].muted);
 }
 
 static void test_mute_group_lands_as_targets(void) {
@@ -5594,9 +5599,9 @@ static void test_selector_mute_acts_now_and_leaves_group(void) {
 // in slot 5), while playing under 1 BAR: audible at once, and no slot keeps a
 // stored mute; its next step plays.
 static void test_selector_mute_clears_stored_mutes_at_once(void) {
-    pattern_set_step(&g_seq.patterns[0], 2, 1, 66, 100, STEP_FLAG_ACTIVE);
-    g_seq.patterns[0].tracks[2].muted = true;
-    g_seq.patterns[5].tracks[2].muted = true;
+    pattern_set_step(0, 2, 1, 66, 100, STEP_FLAG_ACTIVE);
+    g_seq.store.locations[0].tracks[2].muted = true;
+    g_seq.store.locations[5].tracks[2].muted = true;
     sequencer_refresh_track_playback(2, 0);
     sequencer_refresh_track_playback(2, 5);
     play_under_bar();
@@ -5607,7 +5612,7 @@ static void test_selector_mute_clears_stored_mutes_at_once(void) {
     release_step(2);                        // button 3: track 2
     CHECK(seq_get_track_mutes() == 0);
     CHECK(g_seq.track_mutes == 0 && g_seq.mute_pending == 0);
-    for (uint8_t p = 0; p < MAX_PATTERNS; p++) CHECK(!g_seq.patterns[p].tracks[2].muted);
+    for (uint8_t p = 0; p < MAX_PATTERNS; p++) CHECK(!g_seq.store.locations[p].tracks[2].muted);
     fake_midi_length = 0;
     pulses(PULSES_PER_STEP);                // through step 1
     CHECK(count_channel_note_on(2, 66, 100) == 1);

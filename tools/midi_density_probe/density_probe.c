@@ -38,26 +38,26 @@ static void setup(const probe_case_t *c) {
         for (uint8_t kit = 0; kit < 2; kit++) {
             make_kit(kit, (uint8_t)(9 + kit));      // channels 10 and 11 (0-based 9, 10)
             for (uint8_t p = 0; p < MAX_PATTERNS; p++) {
-                g_seq.patterns[p].tracks[kit].output_mode = OUTPUT_MIDI_ONLY;
+                g_seq.store.locations[p].tracks[kit].output_mode = OUTPUT_MIDI_ONLY;
             }
             set_flam(kit, c->flam ? 3 : g_seq.kit_config[kit].flam_pulses);
             uint32_t word = 0;
             for (uint8_t lane = 1; lane < KIT_LANES; lane++) {
                 word = kit_set(word, lane, c->flam ? KIT_FLAM : KIT_NOTE);
             }
-            for (uint8_t s = 0; s < STEPS_PER_BAR; s++) g_seq.patterns[0].kit_steps[kit][s] = word;
+            for (uint8_t s = 0; s < STEPS_PER_BAR; s++) clip_set_kit(&g_seq.store, 0, kit, s, word);
             sequencer_refresh_track_playback(kit, 0);
         }
     }
     for (uint8_t i = 0; i < c->synth; i++) {
         uint8_t t = (uint8_t)(first + i);
-        track_config_t *tc = &g_seq.patterns[0].tracks[t];
+        track_config_t *tc = &g_seq.store.locations[0].tracks[t];
         tc->type = TRACK_TYPE_SYNTH;
         tc->output_mode = OUTPUT_MIDI_ONLY;
         tc->midi_channel = c->one_channel ? 0 : (uint8_t)(t % 16);
         for (uint8_t s = 0; s < STEPS_PER_BAR; s++) {
             // 52 + t: a distinct note per track, above the kit notes (36-51).
-            pattern_set_step(&g_seq.patterns[0], t, s, (uint8_t)(52 + t), 100, STEP_FLAG_ACTIVE);
+            pattern_set_step(0, t, s, (uint8_t)(52 + t), 100, STEP_FLAG_ACTIVE);
         }
         sequencer_refresh_track_playback(t, 0);
     }

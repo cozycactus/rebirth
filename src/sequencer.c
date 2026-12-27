@@ -218,12 +218,10 @@ static inline uint8_t playing_location(uint8_t track) {
     return location < MAX_PATTERNS ? location : 0;
 }
 
-// Under seq_lock.
+// Under seq_lock. Never 0: the timer divides by it.
 static inline uint16_t cell_length(uint8_t location, uint8_t track) {
-    const pattern_t *p = &g_seq.patterns[location];
-    uint16_t length = p->track_length[track] ? p->track_length[track] : p->length;
-    if (length < 1) return 1;
-    return length > STEPS_PER_BAR ? STEPS_PER_BAR : length;
+    uint16_t length = g_seq.store.clips[location][track].length;
+    return length ? length : 1;
 }
 
 static uint16_t __no_inline_not_in_flash_func(playing_length)(uint8_t track) {
@@ -238,12 +236,12 @@ static uint16_t __no_inline_not_in_flash_func(playing_length)(uint8_t track) {
 // same section: a clip shortened since the caller looked never plays a hidden step.
 static bool __no_inline_not_in_flash_func(read_track_step)(uint8_t track, track_read_t *out) {
     uint16_t pos = out->pos;
-    out->step.note = out->step.velocity = out->step.flags = 0;
+    out->step.note = out->step.velocity = out->step.flags = out->step.cond = 0;
     out->kit = 0;
     uint32_t lock_state = seq_lock();
     uint8_t location = playing_location(track);
-    const pattern_t *p = &g_seq.patterns[location];
-    const track_config_t *cfg = &p->tracks[track];
+    const clip_store_t *store = &g_seq.store;
+    const track_config_t *cfg = &store->locations[location].tracks[track];
     out->cfg.type = cfg->type;
     out->cfg.midi_channel = cfg->midi_channel;
     out->cfg.drum_note = cfg->drum_note;
@@ -256,7 +254,8 @@ static bool __no_inline_not_in_flash_func(read_track_step)(uint8_t track, track_
     out->kind = track < KIT_TRACK_SLOTS && cfg->type == TRACK_TYPE_KIT ? ROW_KIT : ROW_EVENTS;
     bool inside = pos < out->length;
     if (inside && out->kind == ROW_KIT) {
-        out->kit = p->kit_steps[track][pos];
+        const block_t *block = clip_find_block(store, store->kit_root[location][track], pos);
+        if (block) out->kit = block->kit[pos % STEPS_PER_BAR];
         const kit_config_t *kit = &g_seq.kit_config[track];
         for (uint8_t v = 0; v < KIT_VOICES; v++) {
             out->kitcfg.note[v] = kit->note[v];
@@ -267,10 +266,14 @@ static bool __no_inline_not_in_flash_func(read_track_step)(uint8_t track, track_
         out->kitcfg.vel_max = kit->vel_max;
         out->kitcfg.flam_pulses = kit->flam_pulses;
     } else if (inside) {
-        const step_t *step = &p->steps[track][pos];
-        out->step.note = step->note;
-        out->step.velocity = step->velocity;
-        out->step.flags = step->flags;
+        const block_t *block = clip_find_block(store, store->clips[location][track].root, pos);
+        if (block) {
+            const step_t *step = &block->step[pos % STEPS_PER_BAR];
+            out->step.note = step->note;
+            out->step.velocity = step->velocity;
+            out->step.flags = step->flags;
+            out->step.cond = step->cond;
+        }
     }
     seq_unlock(lock_state);
     return inside;
@@ -1770,7 +1773,7 @@ void __not_in_flash_func(sequencer_snapshot)(transport_snapshot_t *out) {
         out->track_step[track] = t->state == TRANSPORT_PLAYING ? t->current_track_step[track]
                                                                 : STEP_NONE;
         uint8_t pattern = t->current_pattern[track];
-        if (pattern < MAX_PATTERNS && g_seq.patterns[pattern].tracks[track].muted) {
+        if (pattern < MAX_PATTERNS && g_seq.store.locations[pattern].tracks[track].muted) {
             out->stored_mutes |= TRACK_BIT(track);
         }
     }
@@ -1817,24 +1820,12 @@ void sequencer_panic(void) {
     playback_unlock(playback_irq_state);
 }
 
-// An active step, or on a kit cell a voice hit, within the length. A stored mute does
-// not hide the clip.
-static bool location_has_clip(uint8_t location, uint8_t track) {
-    const pattern_t *p = &g_seq.patterns[location];
-    const uint16_t length = cell_length(location, track);
-    if (kit_is_cell(p, track)) return kit_cell_has_clip(p->kit_steps[track], (uint8_t)length);
-    for (uint16_t step = 0; step < length; step++) {
-        if (p->steps[track][step].flags & STEP_FLAG_ACTIVE) return true;
-    }
-    return false;
-}
-
 void sequencer_refresh_track_playback(uint8_t track, uint8_t pattern_index) {
     if (track >= NUM_TRACKS) return;
     if (pattern_index >= MAX_PATTERNS) return;
 
     // Core 0 alone writes the steps: only the mask needs the lock.
-    bool has_clip = location_has_clip(pattern_index, track);
+    bool has_clip = clip_has_notes(&g_seq.store, pattern_index, track);
     uint64_t bit = 1ull << ((track % PANEL_TRACKS) * 8 + pattern_index % PATTERNS_PER_BANK);
     uint64_t *page = &clip_mask[pattern_index / PATTERNS_PER_BANK][track / PANEL_TRACKS];
     uint32_t lock_state = seq_lock();

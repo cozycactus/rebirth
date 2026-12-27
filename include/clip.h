@@ -11,6 +11,7 @@
 // are linked in and freed after they are taken out. Call the functions that
 // change the store with no lock held.
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include "seq_types.h"
 
@@ -83,6 +84,17 @@ void clip_store_init(clip_store_t *s);
 // One step. A step not stored, or out of range, reads as zero.
 step_t clip_get_step(const clip_store_t *s, uint8_t loc, uint8_t track, uint16_t step);
 uint32_t clip_get_kit(const clip_store_t *s, uint8_t loc, uint8_t slot, uint16_t step);
+
+// The block of the bar `step` is in, or NULL when it is not stored. The timer calls
+// it, in RAM, under the store's lock.
+static inline const block_t *clip_find_block(const clip_store_t *s, uint16_t root, uint16_t step) {
+    if (root == BLOCK_NONE) return NULL;
+    if (root & ROOT_TABLE) {
+        root = s->pool[root & ~ROOT_TABLE].bar[step / STEPS_PER_BAR];
+        return root == BLOCK_NONE ? NULL : &s->pool[root];
+    }
+    return step < STEPS_PER_BAR ? &s->pool[root] : NULL;
+}
 
 // The 16 steps of a bar, for core 0 to read until its next change to the store.
 // Never NULL: a bar not stored gives a bar of zeros.

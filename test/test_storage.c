@@ -50,97 +50,63 @@ static void test_load_resyncs_panel_input(void) {
     resync_calls = mcp_resync_calls = encoder_resync_calls = 0;
     CHECK(flash_storage_load());
     CHECK(all_inputs_resynced(1));
-    fake_flash[STORE_OFFSET + PAT_OFFSET] ^= 1;
+    IMG[V9_LOCS] ^= 1;
     CHECK(!flash_storage_load());
-    fake_flash[STORE_OFFSET + PAT_OFFSET] ^= 1;
+    IMG[V9_LOCS] ^= 1;
     CHECK(all_inputs_resynced(1));
 }
 
-
 // ─── Image helpers ─────────────────────────────────────────────
 
-static flat_project_t flat;             // scratch: what the writers below save
+static flat_project_t flat;             // what the writers of earlier formats save
 
-static void flat_from_ram(flat_project_t *f) {
-    memcpy(f->patterns, g_seq.patterns, sizeof(f->patterns));
-    memcpy(&f->song, &g_seq.song, sizeof(f->song));
-    memcpy(f->kits, g_seq.kit_config, sizeof(f->kits));
+typedef struct {
+    clip_store_t store;
+    song_t       song;
+    kit_config_t kits[NUM_TRACKS];
+} project_t;
+static project_t snap;
+static void ram_take(void) {
+    memcpy(&snap.store, &g_seq.store, sizeof(snap.store));
+    memcpy(&snap.song, &g_seq.song, sizeof(snap.song));
+    memcpy(snap.kits, g_seq.kit_config, sizeof(snap.kits));
 }
-static void flat_to_ram(const flat_project_t *f) {
-    memcpy(g_seq.patterns, f->patterns, sizeof(f->patterns));
-    memcpy(&g_seq.song, &f->song, sizeof(f->song));
-    memcpy(g_seq.kit_config, f->kits, sizeof(f->kits));
-}
-
-// The project in RAM as a version 4, 5 or 6 image, the current slot blank.
-static void write_legacy_image(uint8_t version) {
-    flat_from_ram(&flat);
-    memset(IMG, 0xff, STORE_ERASE);
-    write_eight_track_image(fake_flash + OLD_STORE, &flat, version);
-}
-
-static void reseal_golden_v7(void) {
-    ((store_header_t *)IMG)->checksum = golden_checksum(IMG, V7_GOLDEN_SONG_BYTES, V7_GOLDEN_KITS);
+static void ram_restore(void) {
+    memcpy(&g_seq.store, &snap.store, sizeof(snap.store));
+    memcpy(&g_seq.song, &snap.song, sizeof(snap.song));
+    memcpy(g_seq.kit_config, snap.kits, sizeof(snap.kits));
 }
 
-// Recompute the current checksum after a test edited the image.
-static void reseal_current(void) {
-    store_header_t *header = (store_header_t *)IMG;
-    header->checksum = payload_checksum(IMG + PAT_OFFSET, IMG + SONG_OFFSET, IMG + KIT_OFFSET);
+static bool track_configs_equal(const track_config_t *x, const track_config_t *y) {
+    return x->type == y->type && x->midi_channel == y->midi_channel &&
+           x->drum_note == y->drum_note && x->output_mode == y->output_mode &&
+           x->cv_channel == y->cv_channel && x->gate_length_pct == y->gate_length_pct &&
+           x->muted == y->muted;
 }
 
-// The project in RAM as the format 7 firmware saved it.
-static void write_v7_image(void) {
-    flat_from_ram(&flat);
-    CHECK(flat.song.length <= 256);
-    write_dense_image(IMG, &flat, 7);
-}
-
-static pattern_t *img_patterns(void) { return (pattern_t *)(IMG + PAT_OFFSET); }
-static kit_config_t *img_kits(void) { return (kit_config_t *)(IMG + KIT_OFFSET); }
-
-static flat_project_t snap;
-static void ram_take(void) { flat_from_ram(&snap); }
-static bool ram_unchanged(void) {
-    flat_from_ram(&flat);
-    return memcmp(&snap, &flat, sizeof(snap)) == 0;
-}
-static void ram_restore(void) { flat_to_ram(&snap); }
-
-static void fill_project(bool with_kits) {
-    fill_flat_project(&flat, with_kits);
-    flat_to_ram(&flat);
-}
-
-// Grows the song to `rows` rows.
-static void fill_song_rows(unsigned rows) {
-    flat_from_ram(&flat);
-    fill_flat_song(&flat, rows);
-    flat_to_ram(&flat);
-}
-
-// Leaves nothing in RAM that a load could pass off as loaded.
-static void scribble_ram(void) {
-    memset(g_seq.patterns, 0x5a, sizeof(g_seq.patterns));
-    memset(&g_seq.song, 0x5a, sizeof(g_seq.song));
-    memset(g_seq.kit_config, 0x5a, sizeof(g_seq.kit_config));
-}
-
-// Field by field: a record that was not copied whole has its own padding.
-static bool patterns_equal(const pattern_t *a, const pattern_t *b) {
-    for (uint8_t t = 0; t < NUM_TRACKS; t++) {
-        const track_config_t *x = &a->tracks[t], *y = &b->tracks[t];
-        if (x->type != y->type || x->midi_channel != y->midi_channel ||
-            x->drum_note != y->drum_note || x->output_mode != y->output_mode ||
-            x->cv_channel != y->cv_channel || x->gate_length_pct != y->gate_length_pct ||
-            x->muted != y->muted) return false;
+// The same project, wherever in the pool its bars are.
+static bool stores_equal(const clip_store_t *a, const clip_store_t *b) {
+    if (clip_pool_free(a) != clip_pool_free(b)) return false;
+    for (uint8_t i = 0; i < MAX_PATTERNS; i++) {
+        const location_t *x = &a->locations[i], *y = &b->locations[i];
+        if (x->swing != y->swing || strcmp(x->name, y->name)) return false;
+        for (uint8_t t = 0; t < NUM_TRACKS; t++) {
+            const clip_t *c = &a->clips[i][t], *d = &b->clips[i][t];
+            if (!track_configs_equal(&x->tracks[t], &y->tracks[t]) || c->length != d->length ||
+                c->end != d->end || c->plays != d->plays || c->target != d->target ||
+                c->reserved != d->reserved ||
+                clip_bar_mask(a, i, t, CLIP_NOTES) != clip_bar_mask(b, i, t, CLIP_NOTES) ||
+                clip_bar_mask(a, i, t, CLIP_KIT) != clip_bar_mask(b, i, t, CLIP_KIT)) return false;
+            for (uint8_t bar = 0; bar < CLIP_BARS; bar++) {
+                if (memcmp(clip_bar_steps(a, i, t, bar), clip_bar_steps(b, i, t, bar), V9_BAR_BYTES) ||
+                    memcmp(clip_bar_kit(a, i, t, bar), clip_bar_kit(b, i, t, bar), V9_BAR_BYTES)) return false;
+            }
+        }
     }
-    return memcmp(a->steps, b->steps, sizeof(a->steps)) == 0 &&
-           memcmp(a->track_length, b->track_length, sizeof(a->track_length)) == 0 &&
-           memcmp(a->kit_steps, b->kit_steps, sizeof(a->kit_steps)) == 0 &&
-           a->length == b->length && a->swing == b->swing && strcmp(a->name, b->name) == 0;
+    return true;
 }
 
+// Every row past the song's is zero, and every row's padding.
 // Every row past the song's is zero, and every row's padding.
 static bool song_canonical(const song_t *song) {
     static const song_entry_t empty;
@@ -161,280 +127,596 @@ static bool songs_equal(const song_t *a, const song_t *b) {
     return true;
 }
 
-// What loading an eight-track save of the snapshot must leave in RAM: the
-// first eight tracks as saved and the other 56 as new, in the locations and
-// in the song. Kit steps and kit settings are in a version 6 save only.
-static void check_migrated(uint8_t version) {
-    static pattern_t want;
+static bool ram_unchanged(void) {
+    return stores_equal(&g_seq.store, &snap.store) && songs_equal(&g_seq.song, &snap.song) &&
+           memcmp(g_seq.kit_config, snap.kits, sizeof(snap.kits)) == 0;
+}
+
+// The flat project as version 4, 5 or 6, the current slot blank.
+static void write_legacy_image(uint8_t version) {
+    memset(IMG, 0xff, STORE_ERASE);
+    write_eight_track_image(fake_flash + OLD_STORE, &flat, version);
+}
+
+static void reseal_golden(uint8_t version) {
+    const bool v8 = version == 8;
+    ((store_header_t *)IMG)->checksum =
+        golden_checksum(IMG, v8 ? V8_GOLDEN_SONG_BYTES : V7_GOLDEN_SONG_BYTES,
+                        v8 ? V8_GOLDEN_KITS : V7_GOLDEN_KITS);
+}
+
+// Recompute the version 9 CRC after a test edited the payload.
+static void reseal_v9(void) {
+    put32(IMG + 8, ~crc32_update(UINT32_MAX, IMG + HDR_SIZE, get32(IMG + 12)));
+}
+
+// Leaves nothing in RAM that a load could pass off as loaded.
+static void scribble_ram(void) {
+    memset(&g_seq.store, 0x5a, sizeof(g_seq.store));
+    memset(&g_seq.song, 0x5a, sizeof(g_seq.song));
+    memset(g_seq.kit_config, 0x5a, sizeof(g_seq.kit_config));
+}
+
+// What loading a save of the flat project must leave in RAM: its first `tracks`
+// tracks, each clip's 16 steps as its first bar, and the others as at power-up; kit
+// steps and settings only when the version had them.
+static void check_flat_loaded(unsigned tracks, bool with_kits) {
+    static const uint8_t zero[V9_BAR_BYTES];
+    unsigned blocks = 0;
     for (uint8_t i = 0; i < MAX_PATTERNS; i++) {
-        const pattern_t *saved = &snap.patterns[i];
-        pattern_init(&want, i);
-        memcpy(want.steps, saved->steps, sizeof(want.steps[0]) * OLD_TRACKS);
-        memcpy(want.tracks, saved->tracks, sizeof(want.tracks[0]) * OLD_TRACKS);
-        memcpy(want.track_length, saved->track_length, OLD_TRACKS);
-        memcpy(want.name, saved->name, sizeof(want.name));
-        want.length = saved->length;
-        want.swing = saved->swing;
-        if (version == 6) memcpy(want.kit_steps, saved->kit_steps, sizeof(want.kit_steps));
-        CHECK(patterns_equal(&g_seq.patterns[i], &want));
+        const pattern_v7_t *p = &flat.patterns[i];
+        const location_t *l = &g_seq.store.locations[i];
+        CHECK(l->swing == p->swing && strcmp(l->name, p->name) == 0);
+        for (uint8_t t = 0; t < NUM_TRACKS; t++) {
+            const track_config_v7_t *tc = &p->tracks[t];
+            track_config_t want = {
+                .type = t >= 4 && t < 8 ? TRACK_TYPE_DRUM : TRACK_TYPE_SYNTH,
+                .midi_channel = t % 16, .drum_note = 36 + t,
+                .output_mode = t < NUM_CV_CHANNELS ? OUTPUT_BOTH : OUTPUT_MIDI_ONLY,
+                .cv_channel = t < NUM_CV_CHANNELS ? t : 0, .gate_length_pct = 50,
+            };
+            unsigned length = 16;
+            const void *kit = zero;
+            step_t steps[16] = {{0}};
+            if (t < tracks) {
+                want = (track_config_t){
+                    .type = tc->type, .midi_channel = tc->midi_channel, .drum_note = tc->drum_note,
+                    .output_mode = tc->output_mode, .cv_channel = tc->cv_channel,
+                    .gate_length_pct = tc->gate_length_pct, .muted = tc->muted,
+                };
+                length = p->track_length[t] ? p->track_length[t] : p->length;
+                for (uint8_t s = 0; s < 16; s++) {
+                    steps[s].note = p->steps[t][s].note;
+                    steps[s].velocity = p->steps[t][s].velocity;
+                    steps[s].flags = p->steps[t][s].flags;
+                }
+                if (with_kits && t < KIT_TRACK_SLOTS) kit = p->kit_steps[t];
+            }
+            CHECK(track_configs_equal(&l->tracks[t], &want));
+            const clip_t *clip = &g_seq.store.clips[i][t];
+            CHECK(clip->length == length && clip->end == CLIP_END_LOOP && clip->plays == 1 &&
+                  clip->target == (i + 1) % MAX_PATTERNS && clip->reserved == 0);
+            const uint32_t notes = memcmp(steps, zero, sizeof(steps)) != 0;
+            const uint32_t words = memcmp(kit, zero, sizeof(zero)) != 0;
+            blocks += notes + words;
+            CHECK(clip_bar_mask(&g_seq.store, i, t, CLIP_NOTES) == notes);
+            CHECK(clip_bar_mask(&g_seq.store, i, t, CLIP_KIT) == words);
+            CHECK(memcmp(clip_bar_steps(&g_seq.store, i, t, 0), steps, sizeof(steps)) == 0);
+            CHECK(memcmp(clip_bar_kit(&g_seq.store, i, t, 0), kit, sizeof(zero)) == 0);
+        }
     }
+    CHECK(clip_pool_free(&g_seq.store) == POOL_BLOCKS - blocks);
     static song_t song;
     memset(&song, 0, sizeof(song));
-    song.length = snap.song.length;
-    song.end_mode = snap.song.end_mode;
-    memcpy(song.name, snap.song.name, sizeof(song.name));
+    song.length = flat.song.length;
+    song.end_mode = flat.song.end_mode;
+    memcpy(song.name, flat.song.name, sizeof(song.name));
     for (unsigned i = 0; i < song.length; i++) {
-        memcpy(song.entries[i].pattern_index, snap.song.entries[i].pattern_index, OLD_TRACKS);
-        song.entries[i].repeats = snap.song.entries[i].repeats;
+        memcpy(song.entries[i].pattern_index, flat.song.entries[i].pattern_index, tracks);
+        song.entries[i].repeats = flat.song.entries[i].repeats;
     }
     CHECK(songs_equal(&g_seq.song, &song));
-    CHECK(song_canonical(&g_seq.song));     // rows 256-383 too, after a scribbled RAM
+    CHECK(song_canonical(&g_seq.song));     // the rows past it too, after a scribbled RAM
     kit_config_t defaults;
     kit_config_defaults(&defaults);
     for (uint8_t t = 0; t < NUM_TRACKS; t++) {
-        const kit_config_t *kit = version == 6 && t < OLD_TRACKS ? &snap.kits[t] : &defaults;
+        const kit_config_t *kit = with_kits && t < tracks ? &flat.kits[t] : &defaults;
         CHECK(memcmp(&g_seq.kit_config[t], kit, sizeof(*kit)) == 0);
     }
+}
+static void check_migrated(uint8_t version) {
+    check_flat_loaded(version >= 7 ? NUM_TRACKS : OLD_TRACKS, version >= 6);
+}
+
+// The flat project into RAM, by the way of a version 8 load.
+static void fill_project(bool with_kits, unsigned rows) {
+    fill_flat_project(&flat, with_kits);
+    if (rows > flat.song.length) fill_flat_song(&flat, rows);
+    write_dense_image(IMG, &flat, 8);
+    CHECK(flash_storage_load() == FLASH_LOAD_OK);
 }
 
 static void set_kit_tracks(uint8_t track_a, uint8_t track_b) {
     for (uint8_t pattern = 0; pattern < MAX_PATTERNS; pattern++) {
-        g_seq.patterns[pattern].tracks[track_a].type = TRACK_TYPE_KIT;
-        g_seq.patterns[pattern].tracks[track_b].type = TRACK_TYPE_KIT;
+        for (uint8_t t = 0; t < KIT_TRACK_SLOTS; t++) {
+            track_config_t *tc = &g_seq.store.locations[pattern].tracks[t];
+            if (t == track_a || t == track_b) tc->type = TRACK_TYPE_KIT;
+            else if (tc->type == TRACK_TYPE_KIT) tc->type = TRACK_TYPE_SYNTH;
+        }
     }
 }
 
-static void test_round_trip(void) {
-    set_kit_tracks(1, 4);
-    g_seq.patterns[5].kit_steps[1][3] = kit_set(0, 2, 3);
-    g_seq.patterns[31].kit_steps[4][15] = kit_set(kit_set(0, 0, 1), 7, 2);
-    kit_config_t cfg;
-    kit_config_defaults(&cfg);
-    cfg.note[0] = 40;
-    cfg.vel_normal = 70;
-    cfg.flam_pulses = 5;
-    seq_set_kit_config(1, &cfg);
-    pattern_set_step(&g_seq.patterns[23], 63, 15, 74, 99, STEP_FLAG_ACTIVE);
-    g_seq.song.entries[0].pattern_index[63] = 23;
-    CHECK(flash_storage_save());
-    CHECK(((store_header_t *)IMG)->version == VERSION);
-    ram_take();
-    scribble_ram();
-    CHECK(flash_storage_load());
-    CHECK(g_seq.patterns[5].kit_steps[1][3] == kit_set(0, 2, 3));
-    CHECK(g_seq.patterns[5].tracks[1].type == TRACK_TYPE_KIT);
-    CHECK(g_seq.patterns[0].tracks[4].type == TRACK_TYPE_KIT);
-    CHECK(g_seq.kit_config[1].note[0] == 40);
-    CHECK(g_seq.kit_config[1].vel_normal == 70);
-    CHECK(g_seq.kit_config[1].flam_pulses == 5);
-    CHECK(g_seq.song.entries[0].pattern_index[63] == 23);
-    CHECK(g_seq.patterns[23].steps[63][15].note == 74);
-    CHECK(ram_unchanged());
+// Clips of many lengths with bars here and there, in both layers and past their
+// length, every end, and most of the pool in use.
+static void fill_long_clips(void) {
+    fill_project(true, MAX_SONG_ENTRIES);
+    clip_store_t *store = &g_seq.store;
+    for (uint8_t i = 0; i < MAX_PATTERNS; i++) {
+        for (uint8_t t = 0; t < NUM_TRACKS; t++) {
+            if ((i + t) % 3) clip_clear(store, i, t);
+            clip_t *clip = &store->clips[i][t];
+            CHECK(clip_set_length(store, i, t, (uint16_t)(1 + (i * 64 + t) * 37 % MAX_CLIP_STEPS)));
+            clip->end = (uint8_t)((i + t) % CLIP_END_COUNT);
+            clip->plays = (uint8_t)(1 + (i * 5 + t) % CLIP_PLAYS_MAX);
+            clip->target = (uint8_t)((i + 3 * t) % MAX_PATTERNS);
+            for (uint8_t n = 0; n < (t < 8 ? 6 : 1) && (i + t) % (t < 8 ? 4 : 16) == 0; n++) {
+                uint16_t step = (uint16_t)(1 + ((i + 1) * 83 + t * 7 + n * 101) % (MAX_CLIP_STEPS - 1));
+                CHECK(clip_set_step(store, i, t, step, (step_t){(uint8_t)t, (uint8_t)(1 + n), 5, 0}));
+                if (t < 8) CHECK(clip_set_kit(store, i, t, step, 0x00A41u + n * 0x4000u));
+            }
+        }
+    }
+    CHECK(clip_set_step(store, 31, 63, 511, (step_t){127, 127, 15, 0}));
+    CHECK(clip_set_step(store, 0, 0, 511, (step_t){1, 1, 1, 0}));
+    CHECK(clip_pool_free(store) < POOL_BLOCKS / 2);
+}
 
-    // And a project with every field of all 64 tracks in use.
-    fill_project(true);
+// ─── Version 9 ─────────────────────────────────────────────────
+
+// A save written here by hand from the design's layout, without the writer's
+// constants: the project of patterns_init() but for one location's name and swing,
+// a 20-step clip with bars 0 and 1, one kit bar on track 2 and a song of two rows.
+static uint8_t golden[STORE_ERASE];
+static unsigned write_golden_v9(void) {
+    static const uint8_t kit_defaults[15] =
+        {36, 38, 45, 47, 50, 37, 39, 42, 46, 49, 51, 80, 110, 127, 3};
+    memset(golden, 0xff, sizeof(golden));
+    uint8_t *at = golden + 256;
+    for (unsigned loc = 0; loc < 32; loc++) {
+        for (unsigned t = 0; t < 64; t++) {
+            const uint8_t track[7] = {
+                t >= 4 && t < 8 ? 1 : 0, (uint8_t)(t % 16), (uint8_t)(36 + t),
+                t < 4 ? 2 : 0, t < 4 ? (uint8_t)t : 0, 50, 0,
+            };
+            memcpy(at, track, 7);
+            if (loc == 6 && t == 1) at[0] = 2;      // the kit
+            if (loc == 6 && t == 63) { at[1] = 9; at[6] = 1; }
+            at += 7;
+        }
+        *at++ = loc == 6 ? 61 : 50;
+        memset(at, 0, 9);
+        at[0] = 'P';
+        at[1] = (uint8_t)('A' + loc / 8);
+        at[2] = (uint8_t)('1' + loc % 8);
+        if (loc == 6) memcpy(at, "MY NAME!", 8);
+        at += 9;
+    }
+    for (unsigned loc = 0; loc < 32; loc++) {
+        for (unsigned t = 0; t < 64; t++, at += 13) {
+            memset(at, 0, 13);
+            at[0] = 16;
+            at[3] = 1;
+            at[4] = (uint8_t)((loc + 1) % 32);
+            if (loc == 6 && t == 40) {
+                at[0] = 20;
+                at[2] = 2;                          // NEXT
+                at[3] = 7;
+                at[4] = 30;
+                at[5] = 3;                          // bars 0 and 1
+            }
+        }
+    }
+    memset(at, 0, 32 * 8 * 4);
+    at[(6 * 8 + 1) * 4 + 1] = 2;                    // bar 9 of track 2
+    at += 32 * 8 * 4;
+    memset(at, 0, 384 * 41 + 12);
+    // Row 0: every track at location 21 (10101b); 8 of them are 10101 repeated.
+    static const uint8_t row0[5] = {0xB5, 0xD6, 0x5A, 0x6B, 0xAD};
+    for (unsigned g = 0; g < 8; g++) memcpy(at + g * 5, row0, 5);
+    at[40] = 4;
+    // Row 1: track 1 at 1, track 2 at 31, track 8 at 16, track 64 at 9.
+    at[41] = 0xE1;                                  // 11111 00001, low bits first
+    at[42] = 0x03;
+    at[45] = 0x80;
+    at[41 + 39] = 9 << 3;
+    at[41 + 40] = 255;
+    at += 384 * 41;
+    at[0] = 2;
+    at[2] = 1;                                      // STOP
+    memcpy(at + 3, "TWO ROWS", 8);
+    at += 12;
+    for (unsigned t = 0; t < 64; t++, at += 15) memcpy(at, kit_defaults, 15);
+    CHECK(at - golden == 59276);
+    memset(at, 0, 3 * 64);
+    static const uint8_t first[4] = {60, 100, 1, 0}, last[4] = {72, 127, 15, 0};
+    memcpy(at, first, 4);                           // step 1
+    memcpy(at + 64 + 3 * 4, last, 4);               // step 20
+    at[128 + 5 * 4] = 0x05;                         // step 150: AC and BD
+    at[128 + 5 * 4 + 2] = 0xC0;                     // RC a flam
+    at += 3 * 64;
+    memset(golden, 0, 256);
+    memcpy(golden, "HTBR", 4);
+    golden[4] = 9;
+    put32(golden + 12, (uint32_t)(at - golden) - 256);
+    golden[16] = 2;
+    golden[18] = 1;
+    put32(golden + 8, ~crc32_update(UINT32_MAX, golden + 256, (size_t)(at - golden) - 256));
+    return (unsigned)(at - golden);
+}
+
+static void test_v9_layout_matches_spec(void) {
+    no_old_save();
+    CHECK(~crc32_update(UINT32_MAX, "123456789", 9) == 0xCBF43926u);
+    CHECK(write_golden_v9() == 59276 + 192);
+    memcpy(IMG, golden, sizeof(golden));
+    scribble_ram();
+    CHECK(flash_storage_load() == FLASH_LOAD_OK);
+    const clip_store_t *s = &g_seq.store;
+    CHECK(strcmp(s->locations[6].name, "MY NAME!") == 0 && s->locations[6].swing == 61);
+    CHECK(strcmp(s->locations[31].name, "PD8") == 0 && s->locations[31].swing == 50);
+    CHECK(s->locations[6].tracks[1].type == TRACK_TYPE_KIT);
+    CHECK(s->locations[6].tracks[63].midi_channel == 9 && s->locations[6].tracks[63].muted);
+    const clip_t *clip = &s->clips[6][40];
+    CHECK(clip->length == 20 && clip->end == CLIP_END_NEXT && clip->plays == 7 && clip->target == 30);
+    const step_t a = clip_get_step(s, 6, 40, 0), b = clip_get_step(s, 6, 40, 19);
+    CHECK(a.note == 60 && a.velocity == 100 && a.flags == 1 && b.note == 72 && b.velocity == 127 && b.flags == 15);
+    CHECK(clip_get_kit(s, 6, 1, 149) == 0x00C00005u);
+    CHECK(clip_pool_free(s) == POOL_BLOCKS - 5);        // three bars, two tables
+    CHECK(g_seq.song.length == 2 && g_seq.song.end_mode == SONG_END_STOP);
+    CHECK(strcmp(g_seq.song.name, "TWO ROWS") == 0 && song_canonical(&g_seq.song));
+    const song_entry_t *rows = g_seq.song.entries;
+    for (uint8_t t = 0; t < NUM_TRACKS; t++) CHECK(rows[0].pattern_index[t] == 21);
+    CHECK(rows[0].repeats == 4 && rows[1].repeats == 255);
+    CHECK(rows[1].pattern_index[0] == 1 && rows[1].pattern_index[1] == 31 && rows[1].pattern_index[2] == 0 &&
+          rows[1].pattern_index[7] == 16 && rows[1].pattern_index[63] == 9);
+    CHECK(g_seq.kit_config[63].note[10] == 51 && g_seq.kit_config[63].flam_pulses == 3);
     CHECK(flash_storage_save());
+    CHECK(memcmp(IMG, golden, sizeof(golden)) == 0);
+}
+
+static void test_song_row_packing(void) {
+    for (unsigned n = 0; n < 200; n++) {
+        song_entry_t row = {.repeats = (uint8_t)(n * 7)}, back;
+        for (uint8_t t = 0; t < NUM_TRACKS; t++) row.pattern_index[t] = (uint8_t)((n * 11 + t * (n + 3)) % 32);
+        uint8_t packed[V9_ROW_BYTES];
+        song_row_pack(packed, &row);
+        for (uint8_t t = 0; t < NUM_TRACKS; t++) {      // bits 5i to 5i + 4 of the group's 40
+            uint64_t group = 0;
+            for (uint8_t i = 0; i < 5; i++) group |= (uint64_t)packed[t / 8 * 5 + i] << (8 * i);
+            CHECK(((group >> (5 * (t % 8))) & 31) == row.pattern_index[t]);
+        }
+        CHECK(packed[40] == row.repeats);
+        memset(&back, 0x5a, sizeof(back));
+        song_row_unpack(&back, packed);
+        CHECK(memcmp(&back, &row, sizeof(row)) == 0);
+    }
+}
+
+static void save_and_reload(void) {
+    CHECK(flash_storage_save());
+    CHECK(((store_header_t *)IMG)->version == 9);
     ram_take();
     scribble_ram();
-    CHECK(flash_storage_load());
+    CHECK(flash_storage_load() == FLASH_LOAD_OK);
+    CHECK(ram_unchanged());
+    CHECK(song_canonical(&g_seq.song));
+}
+
+static void test_v9_round_trip(void) {
+    no_old_save();
+    fill_project(true, 5);
+    save_and_reload();
+    fill_long_clips();
+    save_and_reload();
+    song_clear();
+    save_and_reload();
+}
+
+// 384 rows and every block of the pool a bar: the largest save there is.
+static void test_v9_largest_save_fits(void) {
+    no_old_save();
+    fill_project(true, MAX_SONG_ENTRIES);
+    for (uint8_t i = 0; i < MAX_PATTERNS; i++) {
+        for (uint8_t t = 0; t < NUM_TRACKS; t++) {
+            uint32_t words[STEPS_PER_BAR];
+            for (uint8_t n = 0; n < STEPS_PER_BAR; n++) words[n] = 0x00017F01u + (uint32_t)(i + t + n) % 100;
+            if (t < KIT_TRACK_SLOTS) clip_clear(&g_seq.store, i, t);
+            CHECK(clip_set_bar(&g_seq.store, i, t, CLIP_NOTES, 0, words));
+        }
+    }
+    CHECK(clip_pool_free(&g_seq.store) == 0);
+    save_and_reload();
+    CHECK(get32(IMG + 12) + 256 == 190348 && 190348 <= STORE_ERASE);
+}
+
+// Every rule a load checks: the edited save is refused with RAM as it was.
+static void test_v9_rejections(void) {
+    no_old_save();
+    patterns_init();
+    set_kit_tracks(1, 4);
+    song_clear();
+    CHECK(song_append(3, 2));
+    CHECK(clip_set_step(&g_seq.store, 0, 0, 2, (step_t){60, 100, 1, 0}));
+    CHECK(clip_set_kit(&g_seq.store, 0, 1, 2, 5));
+    CHECK(flash_storage_save());
+    ram_take();
+    memcpy(golden, IMG, sizeof(golden));
+    const unsigned clip = V9_CLIPS, song_end = V9_SONG_END, note = V9_BARS + 8, kit = V9_BARS + 64 + 8;
+    CHECK(golden[note] == 60 && golden[kit] == 5);
+    const struct { unsigned at; uint8_t value; } bad[] = {
+        {0, 'X'}, {4, 10}, {5, 1}, {20, 1}, {255, 1},   // magic, version, reserved bytes
+        {12, 1}, {15, 1}, {16, 2}, {18, 0},             // payload length, block counts
+        {V9_LOCS, 3}, {V9_LOCS + 8 * 7, 2},             // a type; a kit on track 9
+        {V9_LOCS + 1, 16}, {V9_LOCS + 2, 128}, {V9_LOCS + 3, 3}, {V9_LOCS + 4, NUM_CV_CHANNELS},
+        {V9_LOCS + 5, 9}, {V9_LOCS + 5, 101}, {V9_LOCS + 6, 2},
+        {V9_LOCS, TRACK_TYPE_KIT},                      // a third kit track
+        {V9_LOCS + 448, 100}, {V9_LOCS + 457, 'X'},     // swing, a name without its end
+        {clip, 0}, {clip + 1, 3}, {clip + 2, 3}, {clip + 3, 0}, {clip + 3, 100}, {clip + 4, 32},
+        {clip + 5, 0}, {clip + 5, 3}, {clip + 9, 1}, {clip + 12, 0x80},
+        {V9_KIT_MASKS + 4, 0}, {V9_KIT_MASKS, 1},
+        {V9_SONG + 41, 1}, {V9_SONG + 383 * 41 + 40, 1},    // past the song's rows
+        {song_end + 1, 2}, {song_end + 2, 2}, {song_end + 11, 'X'},
+        {V9_KITS, 128}, {V9_KITS + 11, 0}, {V9_KITS + 63 * 15 + 14, 13},
+        {note, 128}, {note + 1, 128}, {note + 2, 0x11}, {note + 3, 1},
+        {kit, 6}, {kit + 3, 1},
+    };
+    for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        memcpy(IMG, golden, sizeof(golden));
+        CHECK(IMG[bad[i].at] != bad[i].value);
+        IMG[bad[i].at] = bad[i].value;
+        if (bad[i].at < 12 || bad[i].at > 15) reseal_v9();
+        if (flash_storage_is_valid() || flash_storage_load() != FLASH_LOAD_FAILED) {
+            fprintf(stderr, "byte %u as %u was accepted\n", bad[i].at, bad[i].value);
+            exit(1);
+        }
+        CHECK(ram_unchanged());
+    }
+    // Length 513, whose low byte alone is valid, and a song of 385 rows.
+    memcpy(IMG, golden, sizeof(golden));
+    put16(IMG + clip, 513);
+    reseal_v9();
+    CHECK(flash_storage_load() == FLASH_LOAD_FAILED);
+    memcpy(IMG, golden, sizeof(golden));
+    put16(IMG + song_end, 385);
+    reseal_v9();
+    CHECK(flash_storage_load() == FLASH_LOAD_FAILED);
+    // A changed byte with the old CRC.
+    memcpy(IMG, golden, sizeof(golden));
+    IMG[note] ^= 1;
+    CHECK(flash_storage_load() == FLASH_LOAD_FAILED);
+    CHECK(ram_unchanged());
+    memcpy(IMG, golden, sizeof(golden));
+    CHECK(flash_storage_load() == FLASH_LOAD_OK && ram_unchanged());
+}
+
+// A sound save whose bars and tables are more than the pool: refused by name, RAM as
+// it was. One bar at bar 1 takes two blocks, so 2,048 of them need 4,096.
+static void test_v9_past_the_pool_is_refused(void) {
+    no_old_save();
+    fill_project(false, 5);
+    CHECK(flash_storage_save());
+    ram_take();
+    for (unsigned i = 0; i < MAX_PATTERNS * NUM_TRACKS; i++) put32(IMG + V9_CLIPS + i * V9_CLIP_BYTES + 5, 2);
+    memset(IMG + V9_KIT_MASKS, 0, 1024);
+    memset(IMG + V9_BARS, 0, 2048 * 64);
+    put32(IMG + 12, V9_BARS - 256 + 2048 * 64);
+    put16(IMG + 16, 2048);
+    put16(IMG + 18, 0);
+    reseal_v9();
+    CHECK(!flash_storage_is_valid());
+    CHECK(flash_storage_load() == FLASH_LOAD_POOL_FULL);
+    CHECK(!flash_loaded(FLASH_LOAD_POOL_FULL));
     CHECK(ram_unchanged());
 }
 
-// An eight-track save of a full project loads as check_migrated() says.
-static void expect_legacy_load(uint8_t version) {
-    fill_project(version == 6);
+// Data in RAM that a load would refuse is not saved, and flash is not touched.
+static void test_save_refuses_bad_data(void) {
+    patterns_init();
+    set_kit_tracks(1, 4);
+    song_clear();
+    CHECK(song_append(3, 2));
+    CHECK(flash_storage_save());
     ram_take();
+    const unsigned erases = fake_flash_erases;
+    clip_store_t *s = &g_seq.store;
+    for (int bad = 0; bad < 14; bad++) {
+        switch (bad) {
+        case 0: clip_set_kit(s, 3, 1, 2, 1u << 24); break;
+        case 1: clip_set_kit(s, 3, 4, 500, 2); break;
+        case 2: g_seq.kit_config[1].note[3] = 200; break;
+        case 3: g_seq.kit_config[4].vel_normal = 0; break;
+        case 4: g_seq.kit_config[1].flam_pulses = 13; break;
+        // Kits spread over three tracks, a different one in one location.
+        case 5: s->locations[0].tracks[2].type = TRACK_TYPE_KIT; break;
+        case 6: s->clips[9][9].length = 0; break;
+        case 7: s->clips[9][9].length = 513; break;
+        case 8: s->clips[9][9].plays = 0; break;
+        case 9: s->clips[9][9].target = 32; break;
+        case 10: clip_set_step(s, 31, 63, 511, (step_t){128, 1, 1, 0}); break;
+        case 11: clip_set_step(s, 31, 63, 511, (step_t){1, 1, 0x10, 0}); break;
+        case 12: g_seq.song.entries[0].pattern_index[63] = 32; break;
+        case 13: s->locations[31].swing = 100; break;
+        }
+        CHECK(!flash_storage_save());
+        CHECK(fake_flash_erases == erases);
+        ram_restore();
+    }
+    CHECK(flash_storage_save());
+}
+
+// ─── Earlier formats ───────────────────────────────────────────
+
+static uint8_t *old_slot(void) { return fake_flash + OLD_STORE; }
+
+// An eight-track save of a full project loads as check_migrated() says.
+static void expect_legacy_load(uint8_t version, unsigned rows) {
+    fill_flat_project(&flat, version == 6);
+    fill_flat_song(&flat, rows);
+    flat.patterns[3].track_length[5] = 0;
     write_legacy_image(version);
     scribble_ram();
     CHECK(flash_storage_is_valid());
-    CHECK(flash_storage_load());
+    CHECK(flash_storage_load() == FLASH_LOAD_OLD_SAVE);
     check_migrated(version);
 }
 
 static void test_legacy_images(void) {
-    set_kit_tracks(1, 4);
-    g_seq.patterns[31].kit_steps[4][15] = kit_set(0, 7, 2);
-    g_seq.kit_config[1].note[0] = 42;
-    write_legacy_image(6);
-    g_seq.patterns[31].kit_steps[4][15] = 0;
-    g_seq.kit_config[1].note[0] = 0;
-    CHECK(flash_storage_load());
-    CHECK(g_seq.patterns[31].tracks[4].type == TRACK_TYPE_KIT);
-    CHECK(g_seq.patterns[31].kit_steps[4][15] == kit_set(0, 7, 2));
-    CHECK(g_seq.kit_config[1].note[0] == 42);
-    CHECK(!(g_seq.patterns[23].steps[63][15].flags & STEP_FLAG_ACTIVE));
-    (fake_flash + OLD_STORE)[V6_KIT_OFFSET] ^= 1;
+    expect_legacy_load(6, 5);
+    expect_legacy_load(6, 256);
+    ram_take();
+    old_slot()[V6_KIT_OFFSET] ^= 1;
     CHECK(!flash_storage_load());
-    expect_legacy_load(6);
-    expect_legacy_load(V5_VERSION);
+    expect_legacy_load(V5_VERSION, 5);
     // A flipped byte fails the v5 checksum.
-    write_legacy_image(V5_VERSION);
-    (fake_flash + OLD_STORE)[PAT_OFFSET + 3 * sizeof(pattern_v5_t)] ^= 1;
+    old_slot()[PAT_OFFSET + 3 * sizeof(pattern_v5_t)] ^= 1;
     ram_take();
     CHECK(!flash_storage_is_valid());
     CHECK(!flash_storage_load());
     CHECK(ram_unchanged());
     // A v4 image has no checksum: any checksum field loads.
-    write_legacy_image(LEGACY_VERSION);
-    ((store_header_t *)(fake_flash + OLD_STORE))->checksum = 0x12345678u;
-    CHECK(flash_storage_load());
-    expect_legacy_load(LEGACY_VERSION);
-    // A kit type is not valid in a legacy image.
-    write_legacy_image(V5_VERSION);
-    ((pattern_v5_t *)((fake_flash + OLD_STORE) + PAT_OFFSET))[2].tracks[1].type = TRACK_TYPE_KIT;
-    ((store_header_t *)(fake_flash + OLD_STORE))->checksum =
-        payload_checksum_v5((fake_flash + OLD_STORE) + PAT_OFFSET, (fake_flash + OLD_STORE) + V5_SONG_OFFSET);
-    CHECK(!flash_storage_is_valid());
-    // A song past the limit in a v4 image is rejected.
-    write_legacy_image(LEGACY_VERSION);
-    ((old_song_t *)((fake_flash + OLD_STORE) + V5_SONG_OFFSET))->length = OLD_SONG_ENTRIES + 1;
+    expect_legacy_load(LEGACY_VERSION, 5);
+    ((store_header_t *)old_slot())->checksum = 0x12345678u;
+    CHECK(flash_storage_load() == FLASH_LOAD_OLD_SAVE);
+    // A song past the limit, a location out of range, a kit type: not valid there.
+    old_song_t *song = (old_song_t *)(old_slot() + V5_SONG_OFFSET);
+    song->length = OLD_SONG_ENTRIES + 1;
     CHECK(!flash_storage_load());
+    song->length = 1;
+    CHECK(flash_storage_load());
+    song->entries[0].pattern_index[0] = MAX_PATTERNS;
+    CHECK(!flash_storage_load());
+    song->entries[0].pattern_index[0] = 0;
+    flat.patterns[2].tracks[1].type = TRACK_TYPE_KIT;
+    write_legacy_image(V5_VERSION);
+    CHECK(!flash_storage_is_valid());
 }
 
-// A format 7 save of a full 256-row song loads whole, with every row past it
-// empty; a damaged one is no save.
-static void test_v7_image(void) {
-    fill_project(true);
-    fill_song_rows(256);
-    ram_take();
+// Version 7 and 8 saves of a full song, a clip of the location's length and one with
+// hidden steps. The next save is a version 9 one.
+static void test_v7_and_v8_host_images_migrate(void) {
     no_old_save();
-    write_v7_image();
-    scribble_ram();
-    CHECK(flash_storage_is_valid());
-    CHECK(v7_image_valid() && !v8_image_valid());
-    CHECK(flash_storage_load() == FLASH_LOAD_OK);
-    for (uint8_t i = 0; i < MAX_PATTERNS; i++) CHECK(patterns_equal(&g_seq.patterns[i], &snap.patterns[i]));
-    CHECK(songs_equal(&g_seq.song, &snap.song));
-    CHECK(song_canonical(&g_seq.song));     // rows 256-383 and every row's padding
-    CHECK(memcmp(g_seq.kit_config, snap.kits, sizeof(snap.kits)) == 0);
-
-    // A shorter format 7 song with old rows left past it in the record: they
-    // stay behind.
-    song_clear();
-    fill_song_rows(200);
-    ram_take();
-    write_v7_image();
-    memset(IMG + SONG_OFFSET + 200 * 65, 0x0B, 56 * 65);    // valid locations, stale
-    reseal_golden_v7();
-    scribble_ram();
-    CHECK(flash_storage_load() == FLASH_LOAD_OK);
-    CHECK(songs_equal(&g_seq.song, &snap.song));
-    CHECK(song_canonical(&g_seq.song));
-    fill_song_rows(256);
-
-    // Damaged: a length past 256, a location out of range in row 255, an end
-    // mode out of range (each resealed), a flipped byte (not resealed).
-    uint8_t *song = IMG + SONG_OFFSET;
-    const unsigned end_mode_at = sizeof(song_end_mode_t) == 1 ? 16642 : 16644;
-    const unsigned name_end = sizeof(song_end_mode_t) == 1 ? 16651 : 16656;
-    for (int bad = 0; bad < 6; bad++) {
-        write_v7_image();
-        if (bad == 0) { song[16640] = 1; song[16641] = 1; }           // 257
-        if (bad == 1) song[255 * 65 + 63] = MAX_PATTERNS;
-        if (bad == 2) song[end_mode_at] = 2;
-        if (bad == 3) song[name_end] = 'X';                              // name[8]
-        if (bad <= 3) reseal_golden_v7();
-        if (bad == 4) song[100 * 65 + 7] ^= 1;
-        if (bad == 5) IMG[V7_GOLDEN_KITS + 20] ^= 1;                     // a kit setting
-        ram_take();
-        CHECK(!flash_storage_is_valid());
-        CHECK(flash_storage_load() == FLASH_LOAD_FAILED);
-        CHECK(ram_unchanged());
+    for (uint8_t version = 7; version <= 8; version++) {
+        fill_fixture_project(&flat, version);
+        write_dense_image(IMG, &flat, version);
+        scribble_ram();
+        CHECK(flash_storage_is_valid());
+        CHECK(flash_storage_load() == FLASH_LOAD_OK);
+        check_migrated(version);
+        CHECK(pattern_get_track_length(3, 5) == flat.patterns[3].length);
+        CHECK(pattern_get_track_length(2, 0) == 12);
+        CHECK(clip_get_step(&g_seq.store, 2, 0, 15).velocity == flat.patterns[2].steps[0][15].velocity);
+        CHECK(((store_header_t *)IMG)->version == version);     // the load wrote nothing
+        save_and_reload();
     }
-    // Next to an eight-track save, a damaged format 7 gives the eight-track one.
-    fill_project(true);
+    // Old rows left past a shorter version 7 song, and in the padding of a version 8
+    // row, stay behind.
+    fill_flat_project(&flat, true);
+    fill_flat_song(&flat, 200);
+    write_dense_image(IMG, &flat, 7);
+    memset(IMG + SONG_OFFSET + 200 * 65, 0x0B, 56 * 65);
+    reseal_golden(7);
+    scribble_ram();
+    CHECK(flash_storage_load() == FLASH_LOAD_OK);
+    check_migrated(7);
+    write_dense_image(IMG, &flat, 8);
+    IMG[SONG_OFFSET + 3 * 68 + 66] = 7;
+    memset(IMG + SONG_OFFSET + 200 * 68, 0x0B, 184 * 68);
+    reseal_golden(8);
+    scribble_ram();
+    CHECK(flash_storage_load() == FLASH_LOAD_OK);
+    check_migrated(8);
+}
+
+static void test_damaged_v7_and_v8_are_no_save(void) {
+    no_old_save();
+    fill_project(true, 256);
     ram_take();
+    const bool short_enums = sizeof(song_end_mode_t) == 1;
+    uint8_t *song = IMG + SONG_OFFSET;
+    pattern_v7_t *patterns = (pattern_v7_t *)(IMG + PAT_OFFSET);
+    for (uint8_t version = 7; version <= 8; version++) {
+        const bool v8 = version == 8;
+        const unsigned row = v8 ? 68 : 65, trailer = v8 ? 26112 : 16640;
+        kit_config_t *kits = (kit_config_t *)(IMG + (v8 ? V8_GOLDEN_KITS : V7_GOLDEN_KITS));
+        for (int bad = 0; bad < 15; bad++) {
+            write_dense_image(IMG, &flat, version);
+            switch (bad) {
+            case 0: song[trailer] = 0x81; song[trailer + 1] = 1; break;             // 385 rows
+            case 1: song[255 * row + 63] = MAX_PATTERNS; break;
+            case 2: song[trailer + (short_enums ? 2 : 4)] = 2; break;               // the end mode
+            case 3: song[trailer + (short_enums ? 11 : 16)] = 'X'; break;           // name[8]
+            case 4: patterns[3].kit_steps[1][2] = 1u << 24; break;
+            case 5: patterns[3].kit_steps[4][0] = 2; break;
+            case 6: kits[1].note[3] = 200; break;
+            case 7: kits[4].vel_normal = 0; break;
+            case 8: kits[1].flam_pulses = 13; break;
+            case 9: patterns[0].tracks[2].type = TRACK_TYPE_KIT; break;             // a third kit
+            case 10: patterns[9].steps[63][15].note = 128; break;
+            case 11: patterns[9].length = 0; break;
+            case 12: song[100 * row + 7] ^= 1; break;                               // not resealed
+            case 13: ((uint8_t *)kits)[20] ^= 1; break;                             // nor this
+            case 14: ((store_header_t *)IMG)->version = 10; break;
+            }
+            if (bad <= 11) reseal_golden(version);
+            CHECK(!flash_storage_is_valid());
+            CHECK(flash_storage_load() == FLASH_LOAD_FAILED);
+            CHECK(ram_unchanged());
+        }
+    }
+    // Next to an eight-track save, a damaged one gives the eight-track one.
     write_legacy_image(6);
-    write_v7_image();
+    write_dense_image(IMG, &flat, 7);
     song[3] ^= 1;
     scribble_ram();
     CHECK(flash_storage_load() == FLASH_LOAD_OLD_SAVE);
     check_migrated(6);
-    // A 256-row eight-track song loads whole.
-    fill_project(true);
-    fill_song_rows(256);
-    ram_take();
-    write_legacy_image(6);
-    scribble_ram();
-    CHECK(flash_storage_load() == FLASH_LOAD_OLD_SAVE);
-    check_migrated(6);
 }
 
-// A full 384-row song saves as format 8 and loads back byte for byte, padding
-// included; a damaged one is no save.
-static void test_v8_full_song(void) {
+// Steps in every clip and kit words on tracks 1-8 come to 2,304 bars, which those
+// versions could hold and the pool cannot. With 2,048 the save loads.
+static void test_v7_and_v8_past_the_pool_are_refused(void) {
     no_old_save();
-    fill_project(true);
-    fill_song_rows(MAX_SONG_ENTRIES);
-    CHECK(!song_append(0, 1));
-    CHECK(flash_storage_save());
-    CHECK(((store_header_t *)IMG)->version == 8);
-    const song_t *saved = (const song_t *)(IMG + SONG_OFFSET);
-    CHECK(saved->length == MAX_SONG_ENTRIES);
-    for (unsigned i = 0; i < MAX_SONG_ENTRIES; i++) {
-        const uint8_t *row = IMG + SONG_OFFSET + i * 68;
-        CHECK(row[64] == g_seq.song.entries[i].repeats);
-        CHECK(row[65] == 0 && row[66] == 0 && row[67] == 0);
-    }
+    fill_project(false, 5);
     ram_take();
-    scribble_ram();
-    CHECK(flash_storage_load() == FLASH_LOAD_OK);
-    CHECK(ram_unchanged());
-
-    // Damaged: a length past 384, a location out of range in row 383, a name
-    // without its NUL (each resealed), a flipped byte in row 383, an unknown
-    // version.
-    song_t *img_song = (song_t *)(IMG + SONG_OFFSET);
-    for (int bad = 0; bad < 5; bad++) {
-        CHECK(flash_storage_save());
-        if (bad == 0) img_song->length = MAX_SONG_ENTRIES + 1;
-        if (bad == 1) img_song->entries[383].pattern_index[63] = MAX_PATTERNS;
-        if (bad == 2) img_song->name[8] = 'X';
-        if (bad <= 2) reseal_current();
-        if (bad == 3) img_song->entries[383].pattern_index[5] ^= 1;
-        if (bad == 4) ((store_header_t *)IMG)->version = 9;
+    for (uint8_t version = 7; version <= 8; version++) {
+        fill_flat_project(&flat, true);
+        unsigned bars = MAX_PATTERNS * (FLAT_TRACKS_WITH_STEPS + KIT_TRACK_SLOTS);
+        for (uint8_t i = 0; i < MAX_PATTERNS; i++) {
+            for (uint8_t t = FLAT_TRACKS_WITH_STEPS; t < NUM_TRACKS && bars < 2049; t++, bars++) {
+                flat.patterns[i].steps[t][15].note = 1;     // off and hidden: stored
+            }
+        }
+        CHECK(bars == 2049);
+        write_dense_image(IMG, &flat, version);
         CHECK(!flash_storage_is_valid());
-        CHECK(flash_storage_load() == FLASH_LOAD_FAILED);
+        CHECK(flash_storage_load() == FLASH_LOAD_POOL_FULL);
         CHECK(ram_unchanged());
+        memset(flat.patterns[0].steps[0], 0, sizeof(flat.patterns[0].steps[0]));
+        write_dense_image(IMG, &flat, version);
+        CHECK(flash_storage_load() == FLASH_LOAD_OK);
+        check_migrated(version);
+        CHECK(clip_pool_free(&g_seq.store) == 0);
+        ram_restore();
     }
-
-    // A save writes no stale rows: cleared, the whole song record is zero
-    // but its trailer. A save that holds them (made elsewhere) loads without.
-    song_clear();
-    CHECK(flash_storage_save());
-    for (unsigned i = 0; i < MAX_SONG_ENTRIES * sizeof(song_entry_t); i++) CHECK(IMG[SONG_OFFSET + i] == 0);
-    fill_song_rows(10);
-    ram_take();
-    CHECK(flash_storage_save());
-    img_song->entries[3]._pad[1] = 7;
-    memset(&img_song->entries[50], 0x0B, sizeof(song_entry_t));
-    reseal_current();
-    scribble_ram();
-    CHECK(flash_storage_load() == FLASH_LOAD_OK);
-    CHECK(songs_equal(&g_seq.song, &snap.song) && song_canonical(&g_seq.song));
-
-    // A format 8 save cut short (here, over a format 7 one) leaves neither a
-    // format 8 nor a format 7 save: the save erased the slot first.
-    song_clear();
-    fill_song_rows(200);
-    write_v7_image();
-    CHECK(flash_storage_load() == FLASH_LOAD_OK);
-    fake_flash_programs = 0;
-    fake_flash_program_limit = 2;
-    CHECK(!flash_storage_save());
-    fake_flash_program_limit = UINT32_MAX;
-    CHECK(!flash_storage_is_valid());
-    CHECK(flash_storage_load() == FLASH_LOAD_FAILED);
 }
 
 // A load stopped in the middle of a longer song: Continue starts the loaded
 // song from its first row instead of refusing a position past its end.
 static void test_continue_after_loading_a_shorter_song(void) {
     no_old_save();
-    fill_project(false);
-    fill_song_rows(100);
+    fill_project(false, 100);
     CHECK(flash_storage_save());
-    fill_song_rows(MAX_SONG_ENTRIES);
+    while (song_append(0, 1)) {}
     transport_set_mode(PLAY_MODE_SONG);
     uint32_t lock = seq_lock();
     g_seq.transport.song_position = 300;
@@ -459,6 +741,8 @@ static void test_continue_after_loading_a_shorter_song(void) {
 
 // ─── Files saved by earlier firmware ────────────────────────────
 // test/fixtures (see its README): the RP2040's layout, one-byte enums.
+// ─── Files saved by earlier firmware ────────────────────────────
+// test/fixtures (see its README): the RP2040's layout, one-byte enums.
 static size_t read_fixture(const char *name, uint8_t *to, size_t size) {
     char path[512];
     snprintf(path, sizeof(path), "%s/%s", FIXTURE_DIR, name);
@@ -480,15 +764,13 @@ static void test_fixtures_v4_to_v8_load(void) {
         memset(IMG, 0xff, STORE_ERASE);
         no_old_save();
         bool dense = version >= 7;
-        CHECK(read_fixture(names[version - 4], dense ? IMG : fake_flash + OLD_STORE,
+        CHECK(read_fixture(names[version - 4], dense ? IMG : old_slot(),
                            dense ? STORE_ERASE : OLD_BYTES) > 0);
         fill_fixture_project(&flat, version);
-        flat_to_ram(&flat);
-        ram_take();
         scribble_ram();
         CHECK(flash_storage_load() == (dense ? FLASH_LOAD_OK : FLASH_LOAD_OLD_SAVE));
-        if (dense) CHECK(ram_unchanged());
-        else check_migrated(version);
+        check_migrated(version);
+        save_and_reload();
     }
 }
 
@@ -498,7 +780,7 @@ static void test_fixtures_v4_to_v8_load(void) {
 // holds no valid save the load gives the eight-track one, and its result says
 // which save it gave.
 static void test_load_falls_back_on_the_old_save(void) {
-    fill_project(true);
+    fill_project(true, 5);
     ram_take();
     fake_flash_programs = 0;
     CHECK(flash_storage_save());
@@ -531,7 +813,6 @@ static void test_load_falls_back_on_the_old_save(void) {
     fake_flash_program_skip = UINT32_MAX;
     CHECK(((store_header_t *)IMG)->magic == MAGIC);
     scribble_ram();
-    CHECK(flash_storage_is_valid());
     CHECK(flash_storage_load() == FLASH_LOAD_OLD_SAVE);
     check_migrated(6);
 
@@ -543,99 +824,26 @@ static void test_load_falls_back_on_the_old_save(void) {
     CHECK(ram_unchanged());
 
     // Neither is valid: nothing is loaded.
-    IMG[PAT_OFFSET] ^= 1;
-    (fake_flash + OLD_STORE)[V6_KIT_OFFSET] ^= 1;
+    IMG[V9_LOCS] ^= 1;
+    old_slot()[V6_KIT_OFFSET] ^= 1;
     CHECK(!flash_storage_is_valid());
     CHECK(flash_storage_load() == FLASH_LOAD_FAILED);
     CHECK(ram_unchanged());
 }
 
-enum { BAD_BIT24, BAD_AC2, BAD_NOTE, BAD_VEL0, BAD_FLAM13, BAD_THREE_KITS, BAD_COUNT };
-
-static void apply_bad(int which, pattern_t *patterns, kit_config_t *kits) {
-    switch (which) {
-    case BAD_BIT24: patterns[3].kit_steps[1][2] = 1u << 24; break;
-    case BAD_AC2:   patterns[3].kit_steps[4][0] = 2; break;
-    case BAD_NOTE:  kits[1].note[3] = 200; break;
-    case BAD_VEL0:  kits[4].vel_normal = 0; break;
-    case BAD_FLAM13: kits[1].flam_pulses = 13; break;
-    case BAD_THREE_KITS:
-        patterns[0].tracks[2].type = TRACK_TYPE_KIT;
-        patterns[1].tracks[6].type = TRACK_TYPE_KIT;
-        patterns[2].tracks[7].type = TRACK_TYPE_KIT;
-        break;
-    }
-}
-
-static void test_v6_rejections(void) {
-    no_old_save();
-    for (int which = 0; which < BAD_COUNT; which++) {
-        // Kits on tracks 1 and 4 in all 32 locations, except the three-kit case.
-        set_kit_tracks(1, 4);
-        if (which == BAD_THREE_KITS) {
-            for (uint8_t pattern = 0; pattern < MAX_PATTERNS; pattern++) {
-                g_seq.patterns[pattern].tracks[4].type = TRACK_TYPE_SYNTH;
-            }
-        }
-        CHECK(flash_storage_save());
-        ram_take();
-        apply_bad(which, img_patterns(), img_kits());
-        reseal_current();
-        CHECK(!flash_storage_is_valid());
-        CHECK(!flash_storage_load());
-        CHECK(ram_unchanged());
-        // Saving the same data from RAM is refused, and flash is not touched.
-        unsigned erases = fake_flash_erases;
-        apply_bad(which, g_seq.patterns, g_seq.kit_config);
-        CHECK(!flash_storage_save());
-        CHECK(fake_flash_erases == erases);
-        ram_restore();
-    }
-    // Tracks 1 and 4 hold the same kit in every location: still valid.
-    set_kit_tracks(1, 4);
-    CHECK(flash_storage_save());
-    // Kits spread over two tracks, with a different track each location: three in total.
-    g_seq.patterns[0].tracks[2].type = TRACK_TYPE_KIT;
-    CHECK(!flash_storage_save());
-    set_kit_tracks(1, 4);
-}
-
-// ─── Short lock sections ───────────────────────────────────────
-// seq_lock() keeps Core 0's interrupts off, the UART TX interrupt with them. The load
-// copies one pattern per section, and only once MIDI output is idle. Every seq_lock
-// taken marks a section boundary here: between two, at most one of the MAX_PATTERNS
-// records watched may change. (The playback lock that keeps the external clock from
-// starting anything during a save or a load is no boundary.) The save copies nothing:
-// it programs flash straight from RAM, which it must leave as it was, and it too
-// starts only once MIDI output is idle (the fake's flash_range_erase asserts that).
-
-static uint8_t *watched;
-static uint8_t watched_before[PAT_BYTES];
-static bool watch_started;
-static unsigned most_changed;               // most records changed between two locks
-static unsigned seq_sections_midi_pending;  // seq_lock sections entered with MIDI pending
+// ─── The wire during a save and a load ─────────────────────────
+// Both start only once MIDI output is idle: every seq_lock section taken from then on
+// finds nothing pending (for the save, the fake's flash_range_erase asserts it too).
+// And a save, which programs flash straight from RAM, leaves RAM as it was.
+static unsigned seq_sections_midi_pending;
 
 static void watch_lock(spin_lock_t *lock) {
     fake_uart_writable = true;              // the wire frees up while the caller waits
-    if (lock != spin_lock_instance(g_seq.spinlock_num)) return;
-    if (fake_uart_tx_irq) seq_sections_midi_pending++;
-    if (watch_started) {
-        unsigned changed = 0;
-        for (unsigned p = 0; p < MAX_PATTERNS; p++) {
-            changed += memcmp(watched + p * sizeof(pattern_t),
-                              watched_before + p * sizeof(pattern_t), sizeof(pattern_t)) != 0;
-        }
-        if (changed > most_changed) most_changed = changed;
-    }
-    memcpy(watched_before, watched, PAT_BYTES);
-    watch_started = true;
+    if (lock == spin_lock_instance(g_seq.spinlock_num) && fake_uart_tx_irq) seq_sections_midi_pending++;
 }
 
-// Watches `records`, with a Note On still queued behind a busy wire.
-static void watch(void *records) {
-    watched = records;
-    watch_started = false;
-    most_changed = 0;
+// Watches the locks, with a Note On still queued behind a busy wire.
+static void watch(void) {
     seq_sections_midi_pending = 0;
     fake_before_lock = NULL;
     fake_uart_writable = false;
@@ -644,44 +852,24 @@ static void watch(void *records) {
     fake_before_lock = watch_lock;
 }
 
-// Changes every location in RAM, so a load overwrites each.
-static void change_every_location(void) {
-    for (uint8_t pattern = 0; pattern < MAX_PATTERNS; pattern++) {
-        g_seq.patterns[pattern].swing = 77;
-        g_seq.patterns[pattern].kit_steps[7][15] = 0x55;
-    }
-}
-
-static void test_copies_one_pattern_per_lock_section(void) {
-    for (uint8_t pattern = 0; pattern < MAX_PATTERNS; pattern++) {
-        pattern_init(&g_seq.patterns[pattern], pattern);
-        pattern_set_step(&g_seq.patterns[pattern], 0, pattern % 16, 40 + pattern, 90,
-                         STEP_FLAG_ACTIVE);
-    }
-    song_clear();
-    CHECK(song_append(3, 2));
-
+static void test_storage_waits_for_the_wire(void) {
+    no_old_save();
+    fill_project(true, 5);
     ram_take();
-    watch(g_seq.patterns);
+    watch();
     CHECK(flash_storage_save());
     CHECK(ram_unchanged());
     CHECK(seq_sections_midi_pending == 0);
-
-    change_every_location();
-    watch(g_seq.patterns);
-    CHECK(flash_storage_load());
-    CHECK(most_changed == 1);
+    watch();
+    CHECK(flash_storage_load() == FLASH_LOAD_OK);
     CHECK(seq_sections_midi_pending == 0);
     CHECK(ram_unchanged());
-
-    write_legacy_image(V5_VERSION);
-    change_every_location();
-    watch(g_seq.patterns);
-    CHECK(flash_storage_load());
-    CHECK(most_changed == 1);
+    write_legacy_image(6);
+    watch();
+    CHECK(flash_storage_load() == FLASH_LOAD_OLD_SAVE);
     CHECK(seq_sections_midi_pending == 0);
-    check_migrated(V5_VERSION);
     fake_before_lock = NULL;
+    check_migrated(6);
 }
 
 // Power lost during a save: after any number of the program calls a whole save
@@ -692,9 +880,9 @@ static void test_save_cut_short_is_no_save(void) {
     fake_flash_programs = 0;
     CHECK(flash_storage_save());
     unsigned calls = fake_flash_programs;
-    CHECK(calls >= 4);                      // locations, song, kit settings, header
+    CHECK(calls >= 59276 / 256);
     ram_take();
-    for (unsigned done = 0; done < calls; done++) {
+    for (unsigned done = 0; done < calls; done += done < 3 || done + 8 > calls ? 1 : 7) {
         fake_flash_programs = 0;
         fake_flash_program_limit = done;
         CHECK(!flash_storage_save());
@@ -702,6 +890,14 @@ static void test_save_cut_short_is_no_save(void) {
         CHECK(!flash_storage_load());
         CHECK(ram_unchanged());
     }
+    // Over a version 7 save: the save erased the slot first.
+    fill_flat_project(&flat, true);
+    write_dense_image(IMG, &flat, 7);
+    CHECK(flash_storage_load() == FLASH_LOAD_OK);
+    fake_flash_programs = 0;
+    fake_flash_program_limit = 2;
+    CHECK(!flash_storage_save());
+    CHECK(flash_storage_load() == FLASH_LOAD_FAILED);
     fake_flash_program_limit = UINT32_MAX;
     CHECK(flash_storage_save());
 }
@@ -716,20 +912,18 @@ int main(void) {
     seq_lock_init();
     midi_init();
     g_seq.transport.bpm = DEFAULT_BPM;
-    for (uint8_t pattern = 0; pattern < MAX_PATTERNS; pattern++) {
-        pattern_init(&g_seq.patterns[pattern], pattern);
-    }
+    patterns_init();
     sequencer_init();
-    pattern_set_step(&g_seq.patterns[7], 2, 0, 72, 110, STEP_FLAG_ACTIVE);
+    pattern_set_step(7, 2, 0, 72, 110, STEP_FLAG_ACTIVE);
     CHECK(song_append(7, 2));
     CHECK(!flash_storage_is_valid());
     CHECK(flash_storage_save());
-    CHECK(fake_flash_last_program_offset == STORE_OFFSET + HDR_OFFSET);
+    CHECK(fake_flash_last_program_offset == STORE_OFFSET);      // the header page
     CHECK(flash_storage_is_valid());
-    pattern_clear(&g_seq.patterns[7]);
+    clip_clear(&g_seq.store, 7, 2);
     song_clear();
     CHECK(flash_storage_load());
-    CHECK(g_seq.patterns[7].steps[2][0].note == 72);
+    CHECK(clip_get_step(&g_seq.store, 7, 2, 0).note == 72);
     CHECK(g_seq.song.length == 1);
     CHECK(g_seq.song.entries[0].pattern_index[2] == 7);
 
@@ -740,25 +934,7 @@ int main(void) {
     CHECK(!flash_storage_load());
     transport_stop();
 
-    // A bit flip in an otherwise valid note must fail the checksum.
-    fake_flash[STORE_OFFSET + PAT_OFFSET] ^= 1;
-    CHECK(!flash_storage_load());
-    CHECK(g_seq.patterns[7].steps[2][0].note == 72);
-    fake_flash[STORE_OFFSET + PAT_OFFSET] ^= 1;
-
-    store_header_t *header = (store_header_t *)(fake_flash + STORE_OFFSET);
-    write_legacy_image(LEGACY_VERSION);
-    CHECK(flash_storage_load());
-    old_song_t *saved_song = (old_song_t *)(fake_flash + OLD_STORE + V5_SONG_OFFSET);
-    saved_song->length = OLD_SONG_ENTRIES + 1;
-    CHECK(!flash_storage_load());
-    CHECK(g_seq.song.length == 1);
-    saved_song->length = 1;
-    saved_song->entries[0].pattern_index[0] = MAX_PATTERNS;
-    CHECK(!flash_storage_load());
-
     test_save_cut_short_is_no_save();
-    CHECK(header->version == VERSION);
 
     // MIDI queued by Core 1 just before the lockout is sent before the erase.
     fake_before_lockout = core1_panics_before_lockout;
@@ -766,18 +942,23 @@ int main(void) {
     fake_before_lockout = NULL;
     test_save_resyncs_panel_input();
     test_load_resyncs_panel_input();
-    test_round_trip();
+    test_v9_layout_matches_spec();
+    test_song_row_packing();
+    test_v9_round_trip();
+    test_v9_largest_save_fits();
+    test_v9_rejections();
+    test_v9_past_the_pool_is_refused();
+    test_save_refuses_bad_data();
     test_legacy_images();
+    test_v7_and_v8_host_images_migrate();
+    test_damaged_v7_and_v8_are_no_save();
+    test_v7_and_v8_past_the_pool_are_refused();
     test_fixtures_v4_to_v8_load();
-    test_v7_image();
-    test_v8_full_song();
     test_continue_after_loading_a_shorter_song();
     test_load_falls_back_on_the_old_save();
-    test_v6_rejections();
-    test_copies_one_pattern_per_lock_section();
-    puts("PASS storage round-trip, playback guard, checksum, legacy validation, "
-         "interrupted save, late MIDI before erase, resync after save and load, "
-         "v6 kits, v4/v5/v6 migration, a format 7 save, a full format 8 song, Continue after a load, fallback on the old save, v6 rejections, "
-         "one pattern per lock section");
+    test_storage_waits_for_the_wire();
+    puts("PASS storage: playback guard, interrupted save, late MIDI before erase, resync after "
+         "save and load, version 9 layout, round trip, largest save and rejections, versions 4 to 8 "
+         "migrated, full pool refused, Continue after a load, fallback on the old save");
     return 0;
 }

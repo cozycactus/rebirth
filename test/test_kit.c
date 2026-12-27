@@ -3,6 +3,10 @@
 #include <string.h>
 #include "kit.h"
 
+sequencer_state_t g_seq;
+uint32_t clip_lock(void) { return 0; }
+void clip_unlock(uint32_t state) { (void)state; }
+
 #define CHECK(condition) do { \
     if (!(condition)) { \
         fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition); \
@@ -94,41 +98,32 @@ static void test_lane_names(void) {
     CHECK(memcmp(kit_voice_order, order, sizeof(order)) == 0);
 }
 
-static void test_has_clip(void) {
-    uint32_t steps[STEPS_PER_BAR] = {0};
-    steps[3] = kit_set(0, KIT_LANE_AC, 1);
-    CHECK(!kit_cell_has_clip(steps, STEPS_PER_BAR));
-    steps[5] = kit_set(0, 2, 1);
-    CHECK(!kit_cell_has_clip(steps, 5));
-    CHECK(kit_cell_has_clip(steps, 6));
-}
-
 static void test_track_mask(void) {
-    static pattern_t patterns[32];
-    for (int i = 0; i < 32; i++) pattern_init(&patterns[i], (uint8_t)i);
-    CHECK(kit_track_mask(patterns, 32) == 0);
-    patterns[0].tracks[2].type = TRACK_TYPE_KIT;
-    patterns[31].tracks[5].type = TRACK_TYPE_KIT;
-    CHECK(kit_track_mask(patterns, 32) == 0x24);
-    CHECK(kit_track_mask(patterns, 31) == 0x04);
+    patterns_init();
+    location_t *locations = g_seq.store.locations;
+    CHECK(kit_track_mask(locations, 32) == 0);
+    locations[0].tracks[2].type = TRACK_TYPE_KIT;
+    locations[31].tracks[5].type = TRACK_TYPE_KIT;
+    CHECK(kit_track_mask(locations, 32) == 0x24);
+    CHECK(kit_track_mask(locations, 31) == 0x04);
 }
 
 static void test_cell_mask(void) {
-    static pattern_t patterns[MAX_PATTERNS];
-    for (int i = 0; i < MAX_PATTERNS; i++) pattern_init(&patterns[i], (uint8_t)i);
-    patterns[3].tracks[1].type = TRACK_TYPE_KIT;
-    patterns[0].tracks[6].type = TRACK_TYPE_KIT;
-    CHECK(kit_is_cell(&patterns[3], 1));
-    CHECK(!kit_is_cell(&patterns[0], 1));
-    CHECK(!kit_is_cell(&patterns[3], NUM_TRACKS));
+    patterns_init();
+    location_t *locations = g_seq.store.locations;
+    locations[3].tracks[1].type = TRACK_TYPE_KIT;
+    locations[0].tracks[6].type = TRACK_TYPE_KIT;
+    CHECK(kit_is_cell(&locations[3], 1));
+    CHECK(!kit_is_cell(&locations[0], 1));
+    CHECK(!kit_is_cell(&locations[3], NUM_TRACKS));
     uint8_t location[NUM_TRACKS] = {0};
-    CHECK(kit_cell_mask(patterns, location) == 0x40);
+    CHECK(kit_cell_mask(locations, location) == 0x40);
     location[1] = 3;
-    CHECK(kit_cell_mask(patterns, location) == 0x42);
+    CHECK(kit_cell_mask(locations, location) == 0x42);
     location[6] = 3;                                    // each track's own location
-    CHECK(kit_cell_mask(patterns, location) == 0x02);
+    CHECK(kit_cell_mask(locations, location) == 0x02);
     location[1] = MAX_PATTERNS;                         // out of range: no kit
-    CHECK(kit_cell_mask(patterns, location) == 0);
+    CHECK(kit_cell_mask(locations, location) == 0);
 }
 
 static void test_glyphs(void) {
@@ -144,50 +139,14 @@ static void test_glyphs(void) {
     CHECK(kit_value_glyph(KIT_ACCENT) == 'O' && kit_value_glyph(KIT_FLAM) == 'f');
 }
 
-static void test_pattern_helpers_move_kit_steps(void) {
-    static pattern_t p;
-    pattern_init(&p, 0);
-    for (int t = 0; t < KIT_TRACK_SLOTS; t++) {
-        p.kit_steps[t][0] = 0x10u + t;
-        p.kit_steps[t][15] = 0x20u + t;
-    }
-    pattern_shift_track(&p, 1, +1);
-    CHECK(p.kit_steps[1][0] == 0x21u && p.kit_steps[1][1] == 0x11u && p.kit_steps[1][15] == 0);
-    CHECK(p.kit_steps[0][0] == 0x10u);
-
-    pattern_init(&p, 0);
-    for (int t = 0; t < KIT_TRACK_SLOTS; t++) p.kit_steps[t][0] = 0x10u + t;
-    pattern_shift(&p, -1);
-    for (int t = 0; t < KIT_TRACK_SLOTS; t++) {
-        CHECK(p.kit_steps[t][15] == 0x10u + t);
-        CHECK(p.kit_steps[t][0] == 0);
-    }
-
-    for (int t = 0; t < KIT_TRACK_SLOTS; t++) p.kit_steps[t][4] = 7;
-    pattern_clear_step(&p, 2, 4);
-    CHECK(p.kit_steps[2][4] == 0 && p.kit_steps[3][4] == 7);
-    pattern_clear_track(&p, 3);
-    CHECK(p.kit_steps[3][4] == 0 && p.kit_steps[3][15] == 0 && p.kit_steps[4][4] == 7);
-    pattern_clear(&p);
-    for (int t = 0; t < KIT_TRACK_SLOTS; t++)
-        for (int s = 0; s < STEPS_PER_BAR; s++) CHECK(p.kit_steps[t][s] == 0);
-
-    memset(p.kit_steps, 0xFF, sizeof(p.kit_steps));
-    pattern_init(&p, 0);
-    for (int t = 0; t < KIT_TRACK_SLOTS; t++)
-        for (int s = 0; s < STEPS_PER_BAR; s++) CHECK(p.kit_steps[t][s] == 0);
-}
-
 int main(void) {
     RUN(test_get_set_roundtrip);
     RUN(test_press_cycles);
     RUN(test_ch_clears_oh);
     RUN(test_defaults_and_clamp);
     RUN(test_lane_names);
-    RUN(test_has_clip);
     RUN(test_track_mask);
     RUN(test_cell_mask);
     RUN(test_glyphs);
-    RUN(test_pattern_helpers_move_kit_steps);
     return 0;
 }

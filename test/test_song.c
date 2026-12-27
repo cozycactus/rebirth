@@ -436,19 +436,19 @@ TEST(test_track_mute_bounds) {
 }
 
 TEST(test_track_config_applies_to_every_location) {
-    for (int i = 0; i < MAX_PATTERNS; i++) pattern_init(&g_seq.patterns[i], i);
-    uint8_t other = g_seq.patterns[5].tracks[1].midi_channel;
-    track_config_t cfg = g_seq.patterns[0].tracks[2];
+    patterns_init();
+    uint8_t other = g_seq.store.locations[5].tracks[1].midi_channel;
+    track_config_t cfg = g_seq.store.locations[0].tracks[2];
     cfg.midi_channel = 7;
     seq_set_track_config(2, &cfg);
     for (int p = 0; p < MAX_PATTERNS; p++) {
-        ASSERT_EQ(g_seq.patterns[p].tracks[2].midi_channel, 7);
+        ASSERT_EQ(g_seq.store.locations[p].tracks[2].midi_channel, 7);
     }
-    ASSERT_EQ(g_seq.patterns[5].tracks[1].midi_channel, other);
+    ASSERT_EQ(g_seq.store.locations[5].tracks[1].midi_channel, other);
 }
 
 static track_config_t kit_config_of(uint8_t track) {
-    track_config_t cfg = g_seq.patterns[0].tracks[track];
+    track_config_t cfg = g_seq.store.locations[0].tracks[track];
     cfg.type = TRACK_TYPE_KIT;
     return cfg;
 }
@@ -457,17 +457,17 @@ static track_config_t kit_config_of(uint8_t track) {
 static void assert_track_6_kit_refused(void) {
     static track_config_t before[MAX_PATTERNS];
     for (int p = 0; p < MAX_PATTERNS; p++) {
-        memcpy(&before[p], &g_seq.patterns[p].tracks[6], sizeof(before[p]));
+        memcpy(&before[p], &g_seq.store.locations[p].tracks[6], sizeof(before[p]));
     }
     track_config_t kit = kit_config_of(6);
     ASSERT_FALSE(seq_set_track_config(6, &kit));
     for (int p = 0; p < MAX_PATTERNS; p++) {
-        ASSERT_EQ(memcmp(&before[p], &g_seq.patterns[p].tracks[6], sizeof(before[p])), 0);
+        ASSERT_EQ(memcmp(&before[p], &g_seq.store.locations[p].tracks[6], sizeof(before[p])), 0);
     }
 }
 
 TEST(test_third_kit_refused) {
-    for (int i = 0; i < MAX_PATTERNS; i++) pattern_init(&g_seq.patterns[i], i);
+    patterns_init();
     ASSERT_EQ(seq_kit_tracks(), 0);
     track_config_t kit = kit_config_of(1);
     ASSERT_TRUE(seq_set_track_config(1, &kit));
@@ -475,8 +475,8 @@ TEST(test_third_kit_refused) {
     ASSERT_TRUE(seq_set_track_config(4, &kit));
     ASSERT_EQ(seq_kit_tracks(), (1 << 1) | (1 << 4));
     for (int p = 0; p < MAX_PATTERNS; p++) {
-        ASSERT_EQ(g_seq.patterns[p].tracks[1].type, TRACK_TYPE_KIT);
-        ASSERT_EQ(g_seq.patterns[p].tracks[4].type, TRACK_TYPE_KIT);
+        ASSERT_EQ(g_seq.store.locations[p].tracks[1].type, TRACK_TYPE_KIT);
+        ASSERT_EQ(g_seq.store.locations[p].tracks[4].type, TRACK_TYPE_KIT);
     }
     assert_track_6_kit_refused();
 
@@ -484,52 +484,45 @@ TEST(test_third_kit_refused) {
     kit = kit_config_of(1);
     kit.midi_channel = 9;
     ASSERT_TRUE(seq_set_track_config(1, &kit));
-    track_config_t drum = g_seq.patterns[0].tracks[6];
+    track_config_t drum = g_seq.store.locations[0].tracks[6];
     drum.midi_channel = 11;
     ASSERT_TRUE(seq_set_track_config(6, &drum));
-    ASSERT_EQ(g_seq.patterns[17].tracks[6].midi_channel, 11);
+    ASSERT_EQ(g_seq.store.locations[17].tracks[6].midi_channel, 11);
 
     /* Track 4 a kit in location 31 only: still one of the two. */
-    track_config_t synth = g_seq.patterns[0].tracks[4];
+    track_config_t synth = g_seq.store.locations[0].tracks[4];
     synth.type = TRACK_TYPE_SYNTH;
     ASSERT_TRUE(seq_set_track_config(4, &synth));
     ASSERT_EQ(seq_kit_tracks(), 1 << 1);
-    g_seq.patterns[31].tracks[4].type = TRACK_TYPE_KIT;
+    g_seq.store.locations[31].tracks[4].type = TRACK_TYPE_KIT;
     ASSERT_EQ(seq_kit_tracks(), (1 << 1) | (1 << 4));
     assert_track_6_kit_refused();
 
-    for (int i = 0; i < MAX_PATTERNS; i++) pattern_init(&g_seq.patterns[i], i);
+    patterns_init();
 }
 
 /* ── Pattern access helpers ────────────────────────────── */
 
 TEST(test_seq_active_pattern) {
     g_seq.active_pattern[3] = 7;
-    pattern_t *p = seq_active_pattern(3);
-    ASSERT_TRUE(p == &g_seq.patterns[7]);
+    ASSERT_EQ(seq_active_pattern(3), 7);
 
     g_seq.active_pattern[0] = 3;
-    p = seq_active_pattern(NUM_TRACKS);
-    ASSERT_TRUE(p == &g_seq.patterns[3]);
+    ASSERT_EQ(seq_active_pattern(NUM_TRACKS), 3);
 }
 
 TEST(test_seq_playing_pattern) {
     transport_t *t = (transport_t *)&g_seq.transport;
     t->current_pattern[2] = 7;
-    pattern_t *p = seq_playing_pattern(2);
-    ASSERT_TRUE(p == &g_seq.patterns[7]);
+    ASSERT_EQ(seq_playing_pattern(2), 7);
 }
 
 TEST(test_pattern_locations_independent) {
-    pattern_t *a = &g_seq.patterns[0];
-    pattern_t *b = &g_seq.patterns[1];
-    pattern_init(a, 0);
-    pattern_init(b, 1);
-
-    pattern_set_step(a, 0, 0, 60, 100, STEP_FLAG_ACTIVE);
+    patterns_init();
+    pattern_set_step(0, 0, 0, 60, 100, STEP_FLAG_ACTIVE);
     /* A1 and A2 should be independent locations. */
-    ASSERT_EQ(b->steps[0][0].flags, 0);
-    ASSERT_EQ(a->steps[0][0].note, 60);
+    ASSERT_EQ(clip_get_step(&g_seq.store, 1, 0, 0).flags, 0);
+    ASSERT_EQ(clip_get_step(&g_seq.store, 0, 0, 0).note, 60);
 }
 
 /* ── ReBirth bank helpers ──────────────────────────────── */
@@ -550,9 +543,7 @@ int main(void) {
     printf("\n=== rebirth song mode unit tests ===\n\n");
 
     /* Initialize patterns so helpers work */
-    for (int i = 0; i < MAX_PATTERNS; i++) {
-        pattern_init(&g_seq.patterns[i], i);
-    }
+    patterns_init();
     seq_lock_init();
     midi_init();
     g_seq.transport.bpm = DEFAULT_BPM;

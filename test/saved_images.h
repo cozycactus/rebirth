@@ -11,7 +11,7 @@
 #include "kit.h"
 
 typedef struct {
-    pattern_t    patterns[MAX_PATTERNS];
+    pattern_v7_t patterns[MAX_PATTERNS];
     song_t       song;
     kit_config_t kits[NUM_TRACKS];
 } flat_project_t;
@@ -28,7 +28,7 @@ typedef struct {
 #define FLAT_TRACKS_WITH_STEPS 48
 
 // A project in which the saved fields vary with the location, the track and
-// the step, and stay off the values pattern_init, song_clear and
+// the step, and stay off the values patterns_init, song_clear and
 // kit_config_defaults give: a save or a load that drops or moves one shows.
 // More than eight tracks are filled, so what an eight-track save cannot hold
 // shows too. With kits, tracks 1 and 4 are kits in every location. Lengths run
@@ -36,9 +36,9 @@ typedef struct {
 static void fill_flat_project(flat_project_t *f, bool with_kits) {
     memset(f, 0, sizeof(*f));
     for (uint8_t i = 0; i < MAX_PATTERNS; i++) {
-        pattern_t *p = &f->patterns[i];
+        pattern_v7_t *p = &f->patterns[i];
         for (uint8_t t = 0; t < NUM_TRACKS; t++) {
-            track_config_t *tc = &p->tracks[t];
+            track_config_v7_t *tc = &p->tracks[t];
             bool kit = with_kits && (t == 1 || t == 4);
             tc->type = kit ? TRACK_TYPE_KIT : (i + t) % 2 ? TRACK_TYPE_DRUM : TRACK_TYPE_SYNTH;
             tc->midi_channel = (uint8_t)((t + 1 + i % 15) % 16);
@@ -134,7 +134,7 @@ static void put_song(uint8_t *at, size_t bytes, const song_t *song, unsigned tra
 static void write_eight_track_image(uint8_t *old, const flat_project_t *f, uint8_t version) {
     memset(old, 0xff, 128u * 1024);
     for (uint8_t i = 0; i < MAX_PATTERNS; i++) {
-        const pattern_t *p = &f->patterns[i];
+        const pattern_v7_t *p = &f->patterns[i];
         pattern_v6_t record;
         memset(&record, 0, sizeof(record));
         memcpy(record.steps, p->steps, sizeof(record.steps));
@@ -151,21 +151,17 @@ static void write_eight_track_image(uint8_t *old, const flat_project_t *f, uint8
     uint8_t *song = old + (version == 6 ? V6_SONG_OFFSET : V5_SONG_OFFSET);
     put_song(song, song_bytes, &f->song, OLD_TRACKS, 9, 2304);
     uint32_t crc = UINT32_MAX;
-    if (version == 5) crc = payload_checksum_v5(old + PAT_OFFSET, song);
+    if (version == 5) crc = checksum_of(old + PAT_OFFSET, V5_PAT_BYTES, song, song_bytes, NULL, 0);
     if (version == 6) {
         const size_t bytes = OLD_TRACKS * sizeof(kit_config_t);
         memcpy(old + V6_KIT_OFFSET, f->kits, bytes);
-        crc = crc32_update(UINT32_MAX, old + PAT_OFFSET, V6_PAT_BYTES);
-        crc = crc32_update(crc, song, song_bytes);
-        crc = ~crc32_update(crc, old + V6_KIT_OFFSET, bytes);
+        crc = checksum_of(old + PAT_OFFSET, V6_PAT_BYTES, song, song_bytes, old + V6_KIT_OFFSET, bytes);
     }
     put_header(old, version, crc);
 }
 
 static uint32_t golden_checksum(const uint8_t *img, size_t song_bytes, size_t kits) {
-    uint32_t crc = crc32_update(UINT32_MAX, img + PAT_OFFSET, PAT_BYTES);
-    crc = crc32_update(crc, img + SONG_OFFSET, song_bytes);
-    return ~crc32_update(crc, img + kits, KIT_BYTES);
+    return checksum_of(img + PAT_OFFSET, PAT_BYTES, img + SONG_OFFSET, song_bytes, img + kits, KIT_BYTES);
 }
 
 // Version 7 or 8, into the 64-track slot: patterns, song and kits at the
