@@ -33,7 +33,7 @@ Built for the Raspberry Pi Pico (RP2040) — make full tracks without a computer
 - **External clock** — follows a MIDI Clock on the DIN input (CLOCK INT / EXT /
   AUTO) with Start, Stop, Continue and Song Position Pointer; the OLED shows the
   measured tempo as `EXT 145.0`
-- **Swing value** per pattern (playback timing pending)
+- **Swing** per pattern, 50-75 %: every second 16th plays late, on MIDI, CV and gates; MIDI Clock stays straight
 - **Step flags** — accent, slide, tie (synth and drum tracks)
 
 ## Architecture
@@ -297,13 +297,22 @@ buttons edit it.
   muting. Save/load (9/10) require stopped playback (and no start waiting for
   an external Clock); buttons, pads, MUTE and PLAY held through a save or load
   do nothing afterwards.
+- **Swing.** In the selector, hold button 16 and turn VALUE: the shown pattern's
+  swing goes from 50 % (straight) to 75 % in twelve steps, one 96 PPQN pulse a
+  click. The percentage is where the second 16th of each pair falls (67 % is
+  about a triplet feel); it is drawn beside the pattern's name, and button 16 is
+  lit while the pattern swings. The swing belongs to the pattern (A1-D8), for all
+  its tracks, and is saved with it; tracks playing other patterns keep theirs. A
+  change is heard from the next step. The 16ths are counted from the start of the
+  bar, so a loop of an odd length stays in the groove. Notes keep their GATE share
+  of the longer and shorter steps. Copying a clip does not copy the swing.
 - **External clock.** In the selector, button 15 cycles the clock source:
   `CLOCK INT` (the device is the master, as at power-up), `CLOCK EXT` (it only
   follows a MIDI Clock on the DIN input) and `CLOCK AUTO` (it follows one when
   it is there, else runs on its own); the selector shows `CLK EXT` and button 15
   is lit when the source is not INT. It is not saved.
   - Each Clock received drives four of the 96 PPQN pulses: the first when it
-    arrives, so every step starts on its Clock, the other three spaced by the
+    arrives, so every straight step starts on its Clock, the other three spaced by the
     measured tempo. Steps keep the master's timing, jitter included; a bunch of
     late Clocks is caught up quickly rather than played at once.
   - A Start from the master starts from the beginning on the first Clock after

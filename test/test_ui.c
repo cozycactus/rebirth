@@ -4823,6 +4823,51 @@ static void clocks_in(unsigned count) {
     }
 }
 
+// Every track's prepared row of pattern 0 plays its second 16ths `pulses` late.
+static bool prepared_swing_is(uint8_t pulses) {
+    for (uint8_t track = 0; track < KIT_TRACK_SLOTS; track++) {
+        if (prepared_patterns[0][track].swing_pulses != pulses) return false;
+    }
+    return true;
+}
+
+static void test_step_16_and_value_set_the_swing(void) {
+    press_encoder(1, BTN_LONG_PRESS);
+    CHECK(ui.mode == UI_PATTERN_SELECT);
+    ui_update();
+    CHECK(!(led_mask & (1u << 15)));
+    step_down(1u << 15);
+    turn(1, 6);
+    CHECK(ui.select_pattern == 0);                      // the bank stays
+    CHECK(g_seq.patterns[0].swing == 63);
+    CHECK(g_seq.patterns[1].swing == 50);
+    CHECK(prepared_swing_is(6));
+    CHECK(led_mask & (1u << 15));
+    ui.notify_ticks = 0;
+    display_clear();
+    ui_render();
+    CHECK(text_is(OLED_WIDTH - FONT_CHAR_W * 6, 16, "SW 63%"));
+    turn(1, 100);
+    CHECK(g_seq.patterns[0].swing == 75);
+    turn(1, -100);
+    CHECK(g_seq.patterns[0].swing == 50);
+    CHECK(prepared_swing_is(0));
+    turn(1, 1);
+    CHECK(g_seq.patterns[0].swing == 52);
+    step_up(1u << 15);
+    turn(1, 1);                                         // let go: VALUE is the bank again
+    CHECK(g_seq.patterns[0].swing == 52 && ui.select_pattern == 8);
+}
+
+// Step 16 held from another screen is not a hold of the selector's.
+static void test_step_16_held_from_before_does_not_set_the_swing(void) {
+    step_down(1u << 15);
+    press_encoder(1, BTN_LONG_PRESS);
+    CHECK(ui.mode == UI_PATTERN_SELECT);
+    turn(1, 1);
+    CHECK(g_seq.patterns[0].swing == 50 && ui.select_pattern == 8);
+}
+
 static void test_step_15_cycles_the_clock_source(void) {
     press_encoder(1, BTN_LONG_PRESS);
     CHECK(ui.mode == UI_PATTERN_SELECT);
@@ -5648,6 +5693,8 @@ int main(int argc, char **argv) {
     RUN(test_selector_leds_show_stored_mutes);
     RUN(test_flash_controls_are_blocked_during_playback);
     RUN(test_step_15_cycles_the_clock_source);
+    RUN(test_step_16_and_value_set_the_swing);
+    RUN(test_step_16_held_from_before_does_not_set_the_swing);
     RUN(test_value_turns_set_the_tempo_only_on_the_internal_timer);
     RUN(test_session_tempo_line_names_the_source);
     RUN(test_pattern_view_tempo_ends_left_of_the_transport_symbol);

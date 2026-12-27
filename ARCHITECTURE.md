@@ -210,7 +210,20 @@ lane order.
   Rests, mutes and destination changes release the previous output.
 - Slide provides MIDI legato and a held gate. CV changes by one DAC write;
   there is no programmed analog glide curve.
-- Swing is stored but not implemented in playback.
+- Swing (`pattern_t.swing`, 0-99) is where the second 16th of each pair falls, in
+  percent of the pair: up to 50 is straight, 75 and more is the latest.
+  `pattern_swing_pulses()` rounds it to a delay of 0-12 pulses, kept in the
+  prepared row (`swing_pulses`), so each track has the swing of the location it
+  plays. `run_pulse()` does everything of a step on the straight grid as before:
+  the song, launches, due mutes, loading the row and advancing the playhead (the
+  lights therefore run up to 12 pulses ahead of a late step). Only the outputs of
+  an odd global step of a swung row wait: the track's bit is set in `swing_due`
+  and `play_swung_steps()` plays it that many pulses later, all tracks due on one
+  pulse in one commit. A mute in between silences it. Stop keeps the bit, so
+  Continue plays the step; Start, SPP, a selection while stopped, a mode change
+  and Panic clear it. The steps of a swung row last 24 + d and 24 - d pulses, and
+  the gate, a tie and a flam follow that length (a 12-pulse flam in a 12-pulse
+  step comes one pulse early, before the release).
 
 ## Timing and MIDI
 
@@ -321,11 +334,13 @@ and the reasons are in
 - **Pulses.** A Clock is a hard reference. Its first pulse (4n) runs when it is
   handled; the other three follow at a quarter of the mean of the last four
   intervals (the internal pulse period before two Clocks have been seen). A step
-  is 24 pulses, six Clocks, so every step, MIDI Clock out and launch decision
+  is 24 pulses, six Clocks, so every straight step, MIDI Clock out and launch decision
   (a queued pad or a waiting MUTE change) falls on a received Clock and carries the master's timing, jitter included,
-  plus the handling latency. No pulse runs ahead of the last Clock. An early
+  plus the handling latency. A swung step falls on a Clock when its delay is a
+  multiple of four pulses, else on a sub-pulse placed by the estimate. No pulse
+  runs ahead of the last Clock. An early
   Clock runs the at most three sub-pulses of the previous one at once (never a
-  step boundary). A burst (a Clock less than half the estimate after the last,
+  step boundary, but one may carry a swung step). A burst (a Clock less than half the estimate after the last,
   or one that finds the timer still behind) adds four owed pulses that the timer
   runs four times as fast (never closer than 250 us) until at most three are
   left; owed pulses beyond 48 (two steps) are dropped and counted, so a stall

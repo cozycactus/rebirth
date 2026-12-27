@@ -2140,6 +2140,8 @@ typedef struct {
     uint8_t bars;
 } load_case_t;
 
+static uint8_t load_swing;                  // pattern 0's swing in play_load()
+
 // Kits on tracks 0 and 1 (channels 9 and 10) with every voice on every step, six SYNTH
 // tracks with a note every step, played in wire time; checks the run and returns the
 // flam drops.
@@ -2163,6 +2165,7 @@ static uint32_t play_load(const load_case_t *c) {
             pattern_set_step(&g_seq.patterns[0], track, step, 60, 100, STEP_FLAG_ACTIVE);
         }
     }
+    g_seq.patterns[0].swing = load_swing;
     for (uint8_t track = 0; track < PANEL_TRACKS; track++) {
         set_gate(track, track < 2 ? c->kit_gate_pct : 100);
     }
@@ -2253,6 +2256,258 @@ static void test_all_flam_kits_keep_flams_to_200_bpm(void) {
         load_case_t c = {tempos[i], 100, 3, 2, 8};
         CHECK(play_load(&c) == 0);
     }
+}
+
+// ─── Swing ──────────────────────────────────────────────────────
+
+static void set_swing(uint8_t pattern, uint8_t swing) {
+    g_seq.patterns[pattern].swing = swing;
+    for (uint8_t track = 0; track < NUM_TRACKS; track++) {
+        sequencer_refresh_track_playback(track, pattern);
+    }
+}
+
+// Runs pulse `pulse` (from the start of the run) and all before it.
+static void run_pulses_through(uint32_t pulse) {
+    while (g_seq.transport.pulse_count <= pulse) tick();
+}
+
+// Runs up to `pulse` and checks that it is the one that plays (channel, note).
+static void plays_at(uint32_t pulse, uint8_t channel, uint8_t note) {
+    run_pulses_through(pulse - 1);
+    unsigned before = count_note_on(channel, note);
+    run_pulses_through(pulse);
+    CHECK(count_note_on(channel, note) == before + 1);
+}
+
+static void test_swing_delays_every_second_step(void) {
+    static const uint8_t cases[][2] = {{54, 2}, {58, 4}, {62, 6}, {66, 8}, {75, 12}, {99, 12}};
+    for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        reset();
+        for (uint8_t s = 0; s < STEPS_PER_PATTERN; s++) set_note(0, 0, s, 40 + s, 0);
+        set_swing(0, cases[c][0]);
+        transport_start();
+        CHECK(count_note_on(0, 40) == 0);
+        tick();
+        CHECK(count_note_on(0, 40) == 1);
+        for (uint8_t s = 1; s < STEPS_PER_PATTERN; s++) {
+            plays_at(s * PULSES_PER_STEP + (s % 2 ? cases[c][1] : 0), 0, 40 + s);
+        }
+    }
+}
+
+// Every byte with its pulse, and the gates after every pulse, for a busy pattern.
+static unsigned swing_trace(uint8_t swing, uint32_t *trace, unsigned max) {
+    reset();
+    make_kit(4, 9);
+    set_gate(1, 100);
+    for (uint8_t s = 0; s < STEPS_PER_PATTERN; s++) {
+        set_note(0, 0, s, 40 + s, s % 5 == 1 ? STEP_FLAG_SLIDE : 0);
+        if (s % 3) set_note(0, 1, s, 60, s % 4 == 1 ? STEP_FLAG_TIE : 0);
+        set_kit(0, 4, s, KIT_LANE_BD, s % 2 ? KIT_FLAM : KIT_NOTE);
+    }
+    set_length(0, 1, 7);
+    set_swing(0, swing);
+    transport_start();
+    unsigned n = 0, seen = 0;
+    for (unsigned p = 0; p < 3u * 16u * PULSES_PER_STEP; p++) {
+        tick();
+        CHECK(n + 1u + fake_midi_length - seen <= max);
+        trace[n++] = 0x80000000u | p << 8 | fake_gates;
+        while (seen < fake_midi_length) trace[n++] = fake_midi[seen++];
+    }
+    return n;
+}
+
+static void test_swing_up_to_50_is_straight(void) {
+    static uint32_t straight[16384], other[16384];
+    unsigned n = swing_trace(50, straight, 16384);
+    static const uint8_t same[] = {0, 1, 49};
+    for (unsigned i = 0; i < sizeof(same); i++) {
+        CHECK(swing_trace(same[i], other, 16384) == n);
+        CHECK(memcmp(straight, other, n * sizeof(straight[0])) == 0);
+    }
+    CHECK(swing_trace(62, other, 16384) != n || memcmp(straight, other, n * sizeof(straight[0])));
+}
+
+static void test_swing_leaves_the_midi_clock_straight(void) {
+    reset();
+    set_note(0, 0, 1, 60, 0);
+    set_swing(0, 70);
+    transport_start();
+    for (unsigned p = 0; p < 16u * PULSES_PER_STEP; p++) {
+        unsigned before = count_byte(MIDI_CLOCK);
+        tick();
+        CHECK(count_byte(MIDI_CLOCK) - before == (p % (PPQN / MIDI_PPQN) == 0));
+    }
+}
+
+// The grid decides which steps are late, not the step's number in its loop.
+static void test_swing_follows_the_grid_in_an_odd_loop(void) {
+    reset();
+    for (uint8_t s = 0; s < 3; s++) set_note(0, 0, s, 40 + s, 0);
+    set_length(0, 0, 3);
+    set_swing(0, 75);
+    transport_start();
+    tick();
+    for (unsigned s = 1; s < 12; s++) {
+        plays_at(s * PULSES_PER_STEP + (s % 2 ? 12 : 0), 0, (uint8_t)(40 + s % 3));
+    }
+}
+
+static void test_swing_is_the_playing_patterns(void) {
+    reset();
+    set_note(0, 0, 1, 60, 0);
+    set_note(1, 1, 1, 61, 0);
+    set_swing(1, 75);
+    CHECK(transport_queue_track_pattern(1, 1));
+    transport_start();
+    plays_at(24, 0, 60);                    // A1 is straight
+    plays_at(36, 1, 61);                    // A2 swings, on its own tracks only
+}
+
+// The gate is its share of the step's real length: 50 % of 36 and of 12 pulses.
+static void test_swing_scales_the_gate(void) {
+    reset();
+    set_note(0, 0, 0, 60, 0);
+    set_note(0, 0, 1, 62, 0);
+    set_swing(0, 75);
+    transport_start();
+    run_pulses_through(17);
+    CHECK(fake_midi_count(MIDI_NOTE_OFF) == 0 && (fake_gates & 1u));
+    run_pulses_through(18);
+    CHECK(fake_midi_count(MIDI_NOTE_OFF) == 1 && !(fake_gates & 1u));
+    run_pulses_through(41);
+    CHECK(fake_midi_count(MIDI_NOTE_OFF) == 1 && (fake_gates & 1u));
+    run_pulses_through(42);
+    CHECK(fake_midi_count(MIDI_NOTE_OFF) == 2 && !(fake_gates & 1u));
+}
+
+// A tie holds the gate up to the late step; a rest there ends it.
+static void test_swing_tie_lasts_to_the_late_step(void) {
+    reset();
+    set_note(0, 0, 0, 60, STEP_FLAG_TIE);
+    set_note(0, 0, 1, 60, STEP_FLAG_TIE);
+    set_note(0, 0, 4, 60, STEP_FLAG_TIE);
+    set_swing(0, 75);
+    transport_start();
+    run_pulses_through(47);
+    CHECK((fake_gates & 1u) && fake_gate_rises == 1);
+    run_pulses_through(48);                 // step 2, a rest on the grid
+    CHECK(!(fake_gates & 1u));
+    run_pulses_through(5 * 24 + 11);
+    CHECK(fake_gates & 1u);
+    run_pulses_through(5 * 24 + 12);        // step 5, a rest that comes late
+    CHECK(!(fake_gates & 1u));
+}
+
+static void test_swing_kit_and_the_longest_flam(void) {
+    reset();
+    make_kit(0, KIT_CHANNEL);
+    set_gate(0, 100);
+    set_flam(0, KIT_FLAM_MAX);
+    for (uint8_t s = 0; s < STEPS_PER_PATTERN; s++) set_kit(0, 0, s, KIT_LANE_BD, KIT_FLAM);
+    set_swing(0, 75);
+    transport_start();
+    run_pulses_through(12);
+    CHECK(count_kit(36, 110) == 1);
+    run_pulses_through(35);
+    CHECK(count_kit(36, 80) == 1);
+    run_pulses_through(36);
+    CHECK(count_kit(36, 80) == 2);
+    run_pulses_through(46);
+    CHECK(count_kit(36, 110) == 1);
+    run_pulses_through(47);                 // a pulse inside the 12-pulse step
+    CHECK(count_kit(36, 110) == 2);
+    run_pulses_through(16 * PULSES_PER_STEP - 1);
+    CHECK(count_kit(36, 80) == 16 && count_kit(36, 110) == 16);
+    transport_stop();
+    CHECK(count_kit(36, 0) == 32);          // one release per hit
+}
+
+static void test_mute_before_a_late_step_silences_it(void) {
+    reset();
+    set_note(0, 0, 1, 60, 0);
+    set_swing(0, 75);
+    transport_start();
+    run_pulses_through(30);
+    transport_toggle_mutes_now(TRACK_BIT(0));
+    run_pulses_through(47);
+    CHECK(count_note_on(0, 60) == 0);
+}
+
+// Stopped between the grid and the late step: a Continue plays it, a Start, another
+// pattern, another mode or a Panic does not.
+static void test_stop_before_a_late_step(void) {
+    for (unsigned c = 0; c < 5; c++) {
+        reset();
+        set_note(0, 0, 1, 60, 0);
+        set_note(1, 0, 0, 72, 0);
+        set_swing(0, 75);
+        set_swing(1, 75);
+        transport_start();
+        run_pulses_through(30);
+        if (c == 4) sequencer_panic(); else transport_stop();
+        CHECK(count_note_on(0, 60) == 0);
+        if (c == 1) {
+            transport_start();
+            run_pulses_through(35);
+            CHECK(count_note_on(0, 60) == 0);
+            continue;
+        }
+        if (c == 2) CHECK(transport_queue_track_pattern(0, 1));
+        if (c == 3) {
+            transport_set_mode(PLAY_MODE_SONG);
+            transport_set_mode(PLAY_MODE_PATTERN);
+        }
+        transport_continue();
+        run_pulses_through(47);
+        CHECK(count_note_on(0, 60) == (c == 0));
+        CHECK(count_note_on(0, 72) == 0);
+    }
+}
+
+static void test_swing_across_song_rows(void) {
+    reset();
+    set_note(0, 0, 15, 60, 0);
+    set_note(1, 0, 0, 61, 0);
+    set_note(1, 0, 1, 62, 0);
+    set_swing(0, 75);
+    CHECK(song_append(0, 1));
+    CHECK(song_append(1, 1));
+    transport_set_mode(PLAY_MODE_SONG);
+    transport_start();
+    plays_at(15 * PULSES_PER_STEP + 12, 0, 60);
+    while (count_note_on(0, 61) == 0) tick();
+    CHECK(g_seq.transport.pulse_count == 1);    // on the bar line
+    plays_at(PULSES_PER_STEP, 0, 62);           // the next row is straight
+}
+
+static void test_swing_edit_is_heard_from_the_next_step(void) {
+    reset();
+    for (uint8_t s = 0; s < STEPS_PER_PATTERN; s++) set_note(0, 0, s, 40 + s, 0);
+    transport_start();
+    plays_at(24, 0, 41);
+    set_swing(0, 66);
+    plays_at(48, 0, 42);
+    plays_at(72 + 8, 0, 43);
+    set_swing(0, 50);
+    plays_at(96, 0, 44);
+    plays_at(120, 0, 45);
+}
+
+// The densest swing on a full wire: two flammed kits and six SYNTH tracks at 75 %.
+static void test_swing_under_load_does_not_overflow(void) {
+    load_swing = 75;
+    static const float tempos[] = {120.0f, 200.0f, 300.0f};
+    for (unsigned i = 0; i < sizeof(tempos) / sizeof(tempos[0]); i++) {
+        load_case_t plain = {tempos[i], 100, 3, 0, 8};
+        CHECK(play_load(&plain) == 0);
+        load_case_t flams = {tempos[i], 100, 12, 2, 8};
+        // Above the wire's rate second hits are dropped, as without swing.
+        CHECK((play_load(&flams) == 0) == (tempos[i] <= 200.0f));
+    }
+    load_swing = 0;
 }
 
 // ─── Kit launches, Song mode and type changes ───────────────────
@@ -3300,6 +3555,19 @@ int main(void) {
     RUN(test_restart_sweep_never_overflows);
     RUN(test_all_flam_kits_keep_flams_to_200_bpm);
     RUN(test_kits_at_wire_rate);
+    RUN(test_swing_delays_every_second_step);
+    RUN(test_swing_up_to_50_is_straight);
+    RUN(test_swing_leaves_the_midi_clock_straight);
+    RUN(test_swing_follows_the_grid_in_an_odd_loop);
+    RUN(test_swing_is_the_playing_patterns);
+    RUN(test_swing_scales_the_gate);
+    RUN(test_swing_tie_lasts_to_the_late_step);
+    RUN(test_swing_kit_and_the_longest_flam);
+    RUN(test_mute_before_a_late_step_silences_it);
+    RUN(test_stop_before_a_late_step);
+    RUN(test_swing_across_song_rows);
+    RUN(test_swing_edit_is_heard_from_the_next_step);
+    RUN(test_swing_under_load_does_not_overflow);
     RUN(test_kit_launch_every_quant);
     RUN(test_kit_song_mode);
     RUN(test_kit_song_end_on_busy_wire);

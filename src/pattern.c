@@ -20,7 +20,7 @@ void pattern_init(pattern_t *p, uint8_t index) {
     for (int t = 0; t < NUM_TRACKS; t++) {
         p->track_length[t] = STEPS_PER_PATTERN;
     }
-    p->swing = 50;  // Straight (no swing)
+    p->swing = SWING_STRAIGHT;
     snprintf(p->name, sizeof(p->name), "P%c%d",
              'A' + pattern_bank(index), pattern_slot(index) + 1);
 }
@@ -133,6 +133,21 @@ void pattern_set_track_length(pattern_t *p, uint8_t track, uint8_t length) {
     if (length < 1) length = 1;
     if (length > STEPS_PER_PATTERN) length = STEPS_PER_PATTERN;
     p->track_length[track] = length;
+}
+
+#define SWING_PAIR_PULSES (2 * PULSES_PER_STEP)
+
+uint8_t pattern_swing_pulses(const pattern_t *p) {
+    if (p->swing <= SWING_STRAIGHT) return 0;
+    unsigned pulses = ((p->swing - SWING_STRAIGHT) * SWING_PAIR_PULSES + 50u) / 100u;
+    return (uint8_t)(pulses < SWING_MAX_PULSES ? pulses : SWING_MAX_PULSES);
+}
+
+void pattern_set_swing_pulses(pattern_t *p, int16_t pulses) {
+    if (pulses < 0) pulses = 0;
+    if (pulses > SWING_MAX_PULSES) pulses = SWING_MAX_PULSES;
+    p->swing = (uint8_t)(SWING_STRAIGHT +
+                         (pulses * 100 + SWING_PAIR_PULSES / 2) / SWING_PAIR_PULSES);
 }
 
 uint8_t pattern_bank(uint8_t pattern_index) {

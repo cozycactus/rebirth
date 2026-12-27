@@ -79,6 +79,7 @@ typedef struct {
 
     // PATTERN_SELECT
     uint8_t select_pattern;         // 0–31 (bank A-D × slot 1-8)
+    bool    select_swing_hold;      // step 16 pressed here and still held: VALUE is swing
 
     // TRACK_CONFIG
     uint8_t config_track;           // 0–7
@@ -196,6 +197,7 @@ static uint16_t take_short_releases(uint16_t *pending, const step_buttons_t *ste
 static void drop_step_gestures(void) {
     ui.step_gestures = 0;
     ui.select_short_pending = 0;
+    ui.select_swing_hold = false;
     ui.step_short_pending = 0;
     ui.grid_hold = 0;
     ui.grid_tap_pending = 0;
@@ -1353,8 +1355,26 @@ static void handle_pattern_select(encoder_turn_t e1, encoder_turn_t e2,
                                                (uint8_t)slot);
     }
 
+    // Step button 16 (index 15) held: Enc2 sets the shown pattern's swing, one pulse
+    // per detent. The swing is the pattern's, so every track's row is refreshed.
+    if (steps->pressed & (1u << 15)) ui.select_swing_hold = true;
+    if (!(steps->held & (1u << 15))) ui.select_swing_hold = false;
+    if (ui.select_swing_hold && e2.detents != 0) {
+        uint32_t lock_state = seq_lock();
+        pattern_t *selected = &g_seq.patterns[ui.select_pattern];
+        uint8_t before = pattern_swing_pulses(selected);
+        pattern_set_swing_pulses(selected, (int16_t)(before + e2.detents));
+        bool changed = pattern_swing_pulses(selected) != before;
+        seq_unlock(lock_state);
+        if (changed) {
+            for (uint8_t track = 0; track < NUM_TRACKS; track++) {
+                sequencer_refresh_track_playback(track, ui.select_pattern);
+            }
+        }
+    }
+
     // Enc2 rotate: select bank A-D, one per detent, wrapping.
-    if (e2.detents != 0) {
+    if (!ui.select_swing_hold && e2.detents != 0) {
         int16_t bank = (int16_t)pattern_bank(ui.select_pattern) + (e2.detents > 0 ? 1 : -1);
         if (bank < 0) bank = PATTERN_BANKS - 1;
         if (bank >= PATTERN_BANKS) bank = 0;
@@ -1581,6 +1601,8 @@ static uint16_t build_pattern_select_mask(void) {
     mask |= (1u << 12);
     // Button 15 is lit while the clock source is not INT.
     if (transport_get_clock_source() != CLOCK_SOURCE_INT) mask |= (1u << 14);
+    // Button 16 is lit while the shown pattern swings.
+    if (pattern_swing_pulses(&g_seq.patterns[ui.select_pattern])) mask |= (1u << 15);
     return mask;
 }
 
@@ -2197,6 +2219,7 @@ void ui_render(void) {
                 ui.select_pattern,
                 pattern_get_track_length(&g_seq.patterns[ui.select_pattern],
                                          ui.selected_track),
+                g_seq.patterns[ui.select_pattern].swing,
                 g_seq.transport.queued_pattern[ui.selected_track],
                 (uint8_t)(seq_get_track_mutes() >> panel_first_track()));
             break;

@@ -20,6 +20,8 @@ typedef uint64_t track_mask_t;
 #define NO_QUEUED_PATTERN   0xFF
 #define PPQN                96      // Pulses per quarter note
 #define PULSES_PER_STEP     (PPQN / 4)  // 24 pulses per 16th note at 96 PPQN
+#define SWING_STRAIGHT      50      // %, both 16ths of a pair equally long
+#define SWING_MAX_PULSES    12      // the latest second 16th: 75 % of the pair
 #define DEFAULT_BPM         120.0f
 #define MIN_BPM             20.0f
 #define MAX_BPM             300.0f
@@ -141,7 +143,8 @@ typedef struct {
     track_config_t tracks[NUM_TRACKS];
     uint8_t        length;          // Default/fallback step count: 1-16
     uint8_t        track_length[NUM_TRACKS]; // Per-track/section step count: 1-16
-    uint8_t        swing;           // 0–99, percentage of swing
+    uint8_t        swing;           // 0–99: where the second 16th of each pair falls, in %
+                                    // of the pair; up to SWING_STRAIGHT plays straight
     char           name[9];         // 8 chars + null
     uint32_t       kit_steps[KIT_TRACK_SLOTS][STEPS_PER_PATTERN]; // Kit step words
 } pattern_t;
@@ -327,6 +330,11 @@ void pattern_shift(pattern_t *p, int8_t direction);
 void pattern_shift_track(pattern_t *p, uint8_t track, int8_t direction);
 uint8_t pattern_get_track_length(const pattern_t *p, uint8_t track);
 void pattern_set_track_length(pattern_t *p, uint8_t track, uint8_t length);
+// Pulses the second 16th of each pair is late: 0 (straight, also below 50 %) to
+// SWING_MAX_PULSES (75 % and more), rounded to the nearest pulse.
+uint8_t pattern_swing_pulses(const pattern_t *p);
+// Sets the swing to the whole percentage nearest to `pulses`, clamped to its range.
+void pattern_set_swing_pulses(pattern_t *p, int16_t pulses);
 uint8_t pattern_bank(uint8_t pattern_index);
 uint8_t pattern_slot(uint8_t pattern_index);
 uint8_t pattern_make_index(uint8_t bank, uint8_t slot);
@@ -518,6 +526,7 @@ void display_draw_step_edit(const pattern_t *p, uint8_t track, uint8_t step);
 void display_draw_kit_step_edit(uint8_t track, uint8_t step, uint32_t word, uint8_t cursor_lane);
 void display_draw_pattern_select(uint8_t pattern,
                                   uint8_t length,
+                                  uint8_t swing_pct,
                                   uint8_t queued_pat,
                                   uint8_t mutes);
 void display_draw_track_config(const track_config_t *tc, uint8_t track,
