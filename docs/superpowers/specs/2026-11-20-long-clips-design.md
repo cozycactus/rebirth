@@ -1,7 +1,8 @@
 # Clips up to 512 Steps, Clip Ends and Per-Step Trig Conditions — Design
 
-Date: 2026-11-20. Base: `master` at f8a8737 (64 tracks, save format v7, the
-Pico 2 and Rev B builds). This document replaces the design of 2026-11-17
+Date: 2026-11-20, revised 2026-12-27. Base: `master` at 33f0ddd (64 tracks, a
+song of 384 rows, save format v8, the Pico 2 and Rev B builds); see "Revision of
+2026-12-27". This document replaces the design of 2026-11-17
 (64-step clips on the eight-track firmware), which no longer fits `master`; see
 "Why the earlier design is replaced".
 
@@ -31,6 +32,39 @@ Builds on: `2026-11-16-session-panel-design.md`, `2026-11-16-drum-kit-track-desi
 `2026-11-16-hold-step-edit-design.md`, `2026-11-17-pad-keyboard-design.md`,
 `2026-11-17-midi-keyboard-entry-design.md`.
 
+## Revision of 2026-12-27
+
+`master` moved from f8a8737 to 33f0ddd after the design was approved. The panel
+code (`ui.c`, `display.c`, `session.c`) did not change; the song, the storage and
+the simulator did. What follows from that:
+
+1. **The save is format v9.** `master`'s v8 is the 384-row song (#32). v8 joins
+   v7 as a format that migrates. The four-outputs design, not built either, moves
+   from v9 to v10.
+2. **The song is packed in the save.** With 384 rows of 65 bytes the largest save
+   would be 199,564 bytes, 2,956 over the slot's 196,608. A location is 0-31, so
+   v9 stores it in 5 bits: a row takes 41 bytes, the largest save 190,348 bytes,
+   and 6,260 stay free. The pool keeps its 2,048 blocks and the extension masks
+   stay. RAM keeps `master`'s 68-byte rows.
+3. **RAM** was measured again: about 18,700 bytes free on the RP2040 after the
+   work, not 28,000, since the longer song took 9,472. Today 8,848 are free.
+4. **The song lookahead for LST** is no longer computed inside a song edit. #32
+   brought an edit's lock time to about 0.23 ms, below one MIDI byte (0.32 ms);
+   the lookahead would have taken it over again. An edit now marks the lookahead
+   stale and the timer computes it at the next step boundary, by words.
+5. **The clip importer** (`sim/web/midi_clips.js`) is on `master` and writes v8
+   and v7 images. Its files stay loadable through the migration.
+
+Rejected ways to fit the save:
+
+| Way | Largest save | Free | Why not |
+|---|---:|---:|---|
+| **Pack the locations (chosen)** | 190,348 | 6,260 | |
+| Pool of 2,000 blocks | 196,492 | 116 | 52 bytes left after the four outputs' port table; the next field breaks it |
+| No extension masks | 191,372 | 5,236 | takes away the room for ratchets (Goal 7): the masks alone need 8,192 |
+| A larger slot | 199,564 | — | moves the fixed flash map and the linker limit for 3 KB |
+| Save only the song's rows in use | 199,564 | — | a full song and a full pool still do not fit |
+
 ## Why the earlier design is replaced
 
 The 2026-11-17 design stored 64 steps of both kinds for every clip ("dense")
@@ -38,9 +72,9 @@ on the eight-track firmware. Since then `master` grew to 64 tracks:
 
 - Dense storage is impossible: 64 steps x 64 tracks x 32 locations is about
   0.8 MB, 512 steps several MB; the RP2040 has 256 KiB, the RP2350 520 KB.
-- The RP2040 build of f8a8737 already uses 241,336 bytes of RAM (`.data` +
-  `.bss`); about 19 KB are free.
-- Its save is format v7 in a 192 KiB slot at 0x0B0000, below the 1 MiB MIDI
+- The RP2040 build of 33f0ddd already uses 251,052 bytes of RAM (`.data` +
+  `.bss`); about 9 KB are free.
+- Its save is format v8 in a 192 KiB slot at 0x0B0000, below the 1 MiB MIDI
   Song slot; the earlier design's region at 0x1C0000 now lies inside that slot.
 
 So steps are now allocated per clip from a shared pool. With a pool a 512-step
@@ -94,9 +128,9 @@ heaviest song needs 613 bars of 16 steps.
 6. Every step has a trig condition (codes of 2026-11-17, unchanged). FILL comes
    from a sustain pedal, a latched setting, or automatically every N bars.
 7. Room is kept for ratchets and micro-timing: a clip may later get a third
-   layer (a 4-byte record per step, bars from the same pool); the v8 clip
+   layer (a 4-byte record per step, bars from the same pool); the v9 clip
    record already carries that layer's bar mask, zero for now.
-8. Saves v7 (64 tracks) and v4, v5, v6 (eight tracks) still load.
+8. Saves v8 and v7 (64 tracks) and v4, v5, v6 (eight tracks) still load.
 9. The RP2040 and RP2350 builds have the same capacity, so a save made on one
    loads on the other.
 
@@ -105,12 +139,10 @@ heaviest song needs 613 bars of 16 steps.
 - Ratchets and micro-timing themselves.
 - Follow actions beyond the three end behaviours: no chance, no "any/other"
   targets, no targets on another track.
-- More than 32 locations per track, or more than 256 song entries.
+- More than 32 locations per track, or more than 384 song entries.
 - Probability combined with another condition on one step; per-lane kit
   conditions; PRE, NEI and other Elektron conditions (codes reserved).
 - A save that survives power loss during the save (one slot, as now).
-- Shorter `seq_lock` sections for song edits (they move up to 16.5 KB today; a
-  separate follow-up).
 - Saves on the Rev B's microSD.
 
 ## Anti-goals
@@ -128,23 +160,23 @@ heaviest song needs 613 bars of 16 steps.
 
 ## Constraints and measurements
 
-- **RAM**, f8a8737 RP2040 Release build (`arm-none-eabi-size -A`): `.data`
-  15,180 + `.bss` 226,156 = 241,336 bytes of 256 KiB main SRAM; `.heap` 2,048
+- **RAM**, 33f0ddd RP2040 Release build (`arm-none-eabi-size -A`, GCC 13.2.1,
+  SDK 2.2.0): `.data` 15,020 + `.bss` 236,032 = 251,052 bytes of 256 KiB main SRAM; `.heap` 2,048
   and two 2 KiB stacks (scratch banks) separate. Largest symbols: `g_seq`
-  149,640 (32 `pattern_t` of 4,108 bytes = 131,456), `prepared_patterns` 29,696,
+  159,112 (32 `pattern_t` of 4,108 bytes = 131,456; the song 26,124), `prepared_patterns` 29,696,
   `held` 16,384 (MIDI Song player), `prepared_revision` 8,192,
   `prepared_playback` 7,424.
 - **Struct sizes** with `arm-none-eabi-gcc -mcpu=cortex-m0plus` (enums are one
   byte on this target by default): today's `pattern_t` 4,108 (calibrated); the
   proposed `step_t` 4, `block_t` 64, `clip_t` 8, `location_t` 458, the whole
-  clip store with 2,048 blocks 162,624.
+  clip store with 2,048 blocks 162,628 with its free-list head and count.
 - **Host and simulator builds** use four-byte enums: `pattern_t` is 4,684 bytes
-  there. A v7 image is therefore laid out differently in the simulator than on
+  there. A v7 or v8 image is therefore laid out differently in the simulator than on
   the board. The simulator page keeps no flash across reloads.
 - **Flash map** (`midi_song_flash.ld`, `flash_storage.c`, `midi_song.h`):
   firmware below 0x0B0000; the save slot 0x0B0000-0x0E0000 (192 KiB,
   `STORE_ERASE` = the whole slot); MIDI Song 0x0E0000-0x1E0000; the
-  eight-track save 0x1E0000-0x200000. The load takes v7 when valid, else the
+  eight-track save 0x1E0000-0x200000. The load takes v8 when valid, else v7, else the
   eight-track save (`flash_load_t`, `FLASH_LOAD_OLD_SAVE`).
 - **Playback** today: each of the 64 tracks plays a prepared 16-step row.
   Tracks 1-8 copy theirs from `prepared_patterns`; tracks 9-64 snapshot and
@@ -154,7 +186,8 @@ heaviest song needs 613 bars of 16 steps.
 - **Song mode**: an entry is `repeats` bars of 16 steps; a track whose location
   does not change keeps playing through entries.
 - **Song edits** (`song_insert_patterns()`, `song_remove()`, `song_move()`)
-  `memmove` up to 255 x 65 bytes under `seq_lock`.
+  shift up to 383 rows of 68 bytes under `seq_lock` with `song_move_rows()`, by
+  words from RAM: about 0.23 ms on the RP2040, by instruction count.
 - **Narrow types**: `transport_t.current_track_step`,
   `transport_snapshot_t.track_step`, `ui.edit_step`, lengths and playheads in
   the UI and display API are `uint8_t`; `locate_song()` narrows a position to
@@ -235,7 +268,7 @@ typedef union {
 ```
 
 A kit word keeps its layout; its free bits 24-31 hold the kit step's condition
-(today's validator requires them to be zero, so no v7 save uses them).
+(today's validator requires them to be zero, so no v7 or v8 save uses them).
 
 ### The clip and the location
 
@@ -315,14 +348,16 @@ block_t    pool[POOL_BLOCKS];
 
 | RP2040, bytes | Today | After |
 |---|---:|---:|
-| `.data` + `.bss` | 241,336 | about 232,000 |
-| of which clip storage | 131,456 (32 `pattern_t`) | 162,624 (locations, clips, kit roots, pool) |
+| `.data` + `.bss` | 251,052 | about 241,200 |
+| of which clip storage | 131,456 (32 `pattern_t`) | 162,628 (locations, clips, kit roots, pool) |
 | of which prepared rows, revisions, ids | 45,632 | 0 |
 | new counters (pass, residues, idle, song lookahead, FILL, seed) | — | about 1,600 |
 | new code in RAM (estimate) | — | about 3,000 |
-| free main SRAM (after the 2 KiB heap) | about 18,800 | about 28,000 |
+| free main SRAM (after the 2 KiB heap) | 8,848 | about 18,700 |
 
-The RP2350 build has the same layout and about 290 KB free. The pool has the
+"Today" is measured on 33f0ddd; "After" is arithmetic from the measured symbols
+and the compiled struct sizes. The RP2350 build has the same layout and about
+280 KB free. The pool has the
 same 2,048 blocks there (my call): the save slot bounds what can be saved
 (below), and one size means every save loads on both chips. The heaviest test
 song needs 613 bars plus at most 180 tables, under 800 of the 2,048 blocks.
@@ -523,12 +558,16 @@ step; for a kit, all 12 lanes.
     the track goes idle there.
   - **Song mode**: `song_change_bars[track]` (1-32 = the location changes at the
     end of the current bar or of the 2nd ... 32nd bar from now; 0 = not within
-    32 bars) is computed once per bar inside `advance_song_position()` and again
-    by every song edit, with the same rules as the song walk (0-repeat entries
+    32 bars) is computed once per bar inside `advance_song_position()`. A song
+    edit only sets a stale flag in its `seq_lock` section, and the timer computes
+    it again at the next step boundary, before any condition is evaluated (LST is
+    read nowhere else), so an edit holds the lock no longer than today. It uses the same rules as the song walk (0-repeat entries
     skipped, LOOP wrapping, the end in STOP counting as a change). Then
     `D = (song_change_bars − 1) * 16 + 16 − global % 16`. Thirty-two bars cover
-    the longest clip. The walk visits at most 32 bars of entries and compares
-    64 locations per entry: at most 2,048 byte compares, once per bar.
+    the longest clip. The walk ends after 32 bars or one round of the song: it
+    compares the locations of at most 32 rows, 16 words each (at most 512 word
+    compares; bytes are looked at only in a word that differs), and reads only
+    `repeats` of the 0-repeat rows between them, at most 384.
   - No change known: LST false, !LST true. A queue is applied at a boundary
     before that boundary's step is evaluated, so under STEP, and with a 1-step
     clip under TRACK LOOP, LST never fires. Stop and Panic cannot be foreseen.
@@ -680,7 +719,7 @@ in a new bar, a migration), it is refused as a whole and the OLED shows
 
 ### Gesture map
 
-Against `src/ui.c` at f8a8737:
+Against `src/ui.c` at 33f0ddd (unchanged since f8a8737):
 
 | Where | Control | Today | Now | Kind of change |
 |---|---|---|---|---|
@@ -708,30 +747,35 @@ but the Pattern view and the step editors); held SYNTH step plus pad
 An idle track's location shows as a clip that is present but not playing. The
 snapshot (`transport_snapshot_t`) gains the `idle` mask.
 
-## Save format v8
+## Save format v9
 
 ### Layout
 
-Same slot (0x0B0000, 192 KiB), same erase of the whole slot. Unlike v7 the
+Same slot (0x0B0000, 192 KiB), same erase of the whole slot. Unlike v7 and v8 the
 image is defined byte by byte, little-endian, so the board, the host tests, the
 simulator and an importer on a computer write and read the same bytes.
 
 | Offset | Content | Bytes |
 |---|---|---:|
-| 0 | header: `u32` magic `RBTH` at 0, `u8` version 8 at 4, three zero bytes, `u32` CRC32 at 8, `u32` payload length at 12, `u16` data blocks at 16, `u16` kit blocks at 18, zeros to 256 | 256 |
+| 0 | header: `u32` magic `RBTH` at 0, `u8` version 9 at 4, three zero bytes, `u32` CRC32 at 8, `u32` payload length at 12, `u16` data blocks at 16, `u16` kit blocks at 18, zeros to 256 | 256 |
 | 256 | 32 locations: for each of 64 tracks 7 bytes (type, MIDI channel, drum note, output mode, CV pair, gate %, muted), then swing, then name (9 bytes, zero-padded) | 14,656 |
-| then | 2,048 clips, location-major: `u16` length, end, plays, target, `u32` note bar mask (bit `b`: bar `b` of the note layer is stored), `u32` extension bar mask (zero in v8) | 26,624 |
+| then | 2,048 clips, location-major: `u16` length, end, plays, target, `u32` note bar mask (bit `b`: bar `b` of the note layer is stored), `u32` extension bar mask (zero in v9) | 26,624 |
 | then | 256 kit masks, location-major, slots 1-8: `u32` bar mask of the kit layer | 1,024 |
-| then | song: 256 entries of 64 locations and repeats, `u16` length, end mode, name (9) | 16,652 |
+| then | song: 384 rows of 41 bytes (64 locations of 5 bits, then repeats), `u16` length, end mode, name (9) | 15,756 |
 | then | kit settings: 64 x (11 notes, normal, accent, max, flam) | 960 |
 | then | note bars in clip order, each clip's set mask bits in rising order: 16 x (note, velocity, flags, condition) | 64 each |
 | then | kit bars in the same order: 16 x `u32` | 64 each |
 
-The fixed part is 60,172 bytes. Tables are not saved; the load rebuilds them
-from the masks. With all 2,048 blocks as data the image is 191,244 bytes, below
-the slot's 196,608. The extension mask is room for the ratchet and micro-timing
-layer (Goal 7): the firmware that first fills it writes version 9 with this
-layout. The CRC32 (as v7's `crc32_update`) covers bytes 256 to the
+**A song row**: tracks `8g` to `8g + 7` take the 5 bytes from `5g` on, a 40-bit
+little-endian number with track `8g + i` in bits `5i` to `5i + 4` (`g` 0-7);
+byte 40 is `repeats`. Rows past the song's length are zero. More than 32
+locations a track would need a new format in any case.
+
+The fixed part is 59,276 bytes. Tables are not saved; the load rebuilds them
+from the masks. With all 2,048 blocks as data the image is 190,348 bytes, 6,260 below
+the slot's 196,608. A static assert in the code holds this bound. The extension mask is room for the ratchet and micro-timing
+layer (Goal 7): the firmware that first fills it writes a new version
+with this layout. The CRC32 (as v8's `crc32_update`) covers bytes 256 to the
 payload end.
 
 ### Validation
@@ -743,7 +787,8 @@ a bar above 0) at most `POOL_BLOCKS`, else the load is refused with
 `POOL FULL`; every step: note and velocity ≤ 127, flag bits 4-7 zero, a known
 condition; every kit word: AC 0 or 1, a known condition in bits 24-31; kit
 masks only on tracks 1-8 and at most two kit tracks across all locations; the
-song and kit settings as v7 checks them; the CRC.
+song (length at most 384, end mode, name; a packed location cannot be out of
+range; rows past the length zero) and kit settings as v8 checks them; the CRC.
 
 ### Save
 
@@ -751,37 +796,44 @@ Transport stopped, MIDI output idle, as now. Core 0 serializes the image on the
 fly through one 256-byte page buffer, twice: a pass computing the CRC and the
 length, then (core 1 parked, interrupts off) the erase of the slot and a pass
 programming the pages; the header last. No other buffer. In the simulator:
-48 sectors at 40 ms and at most 748 pages at 0.4 ms, about 2.2 s against the
-artist's 2.6 s wait (v7 today: about 2.15 s).
+48 sectors at 40 ms and at most 744 pages at 0.4 ms, about 2.2 s against the
+artist's 2.6 s wait (v8 today: about the same).
 
 ### Load and migration
 
-The load probes the slot: version 8, else version 7, else the eight-track save
+The load probes the slot: version 9, else version 8, else version 7, else the eight-track save
 at 0x1E0000 (v4, v5, v6), as `master` does today with its fallback result.
 
-- **v7** is read through frozen copies of today's types (`pattern_v7_t`,
-  `song_v7_t`), compiled in the build's own ABI, so the board reads the board's
-  v7 (4,108 bytes a location) and the simulator its own (4,684). Each clip gets
+- **v8 and v7** hold the same patterns and kits and differ in the song. They are
+  read through frozen types (`pattern_v7_t` for both, a copy of today's
+  `pattern_t`; `song_v8_t`, a copy of today's `song_t`; `song_v7_t`, on `master`
+  already), compiled in the build's own ABI, so the board reads the board's
+  images (4,108 bytes a location) and the simulator its own (4,684). Each clip gets
   its length (`track_length`, or the location's default when 0), its 16 steps
   as bar 0 when any byte is non-zero, its kit words likewise for tracks 1-8,
   end LOOP, plays 1, target the next location. Hidden steps are kept.
-- **v4-v6** go through today's readers, with their step, track settings and
-  song end mode frozen as `step_v3_t`, `track_config_v7_t` and a one-byte end
-  mode, then the same conversion for eight tracks; tracks 9-64 stay empty.
-- **Capacity**: a v7 image needs one block per non-empty bar, at most 2,304
+- **v4-v6** go through today's readers, with their step and track settings
+  frozen as `step_v3_t` and `track_config_v7_t` (the enums stay the build's own, as
+  in `old_song_t`), then the same conversion for eight tracks; tracks 9-64 stay empty.
+- **Capacity**: a v7 or v8 image needs one block per non-empty bar, at most 2,304
   (2,048 note layers and 256 kit layers). An image needing more than 2,048 is
-  refused with `POOL FULL` before RAM is touched (my call: a full v7 save would
-  have nearly every clip of every track in use). No eight-track save comes near.
+  refused with `POOL FULL` before RAM is touched (my call: a full save would
+  have nearly every clip of every track in use). No eight-track save comes near;
+  the largest of the eight Twisted songs as `midi_clips.js` lays them out needs 371.
+- `transport_song_loaded()` runs after every load, as today, and also clears `idle`
+  and `pass`.
 
-After an update, LOAD migrates; the first SAVE writes v8 over the v7. Firmware
-without this change finds no valid v7 in the slot and falls back to the
+After an update, LOAD migrates; the first SAVE writes v9 over the old image. Firmware
+without this change finds no valid save in the slot and falls back to the
 eight-track save, if one is still there. Both go into `README.md` and the
 manual's change list in the pull request.
 
 ### Importers
 
-The importer on the spike branch writes v7 in the simulator's layout today. It
-moves to v8, which needs no knowledge of the compiler's layout: a loop becomes
+`sim/web/midi_clips.js` on `master` writes v8 images (v7 for a core of 256 rows) in
+the simulator's layout, 16-step clips only. They load through the migration, so
+the file stays as it is in this work; its check reads the firmware's own saves
+as v9. For long clips it can move to v9 later, which needs no knowledge of the compiler's layout: a loop becomes
 a LOOP clip, a passage a STOP clip with plays 1 (or NEXT to the passage that
 follows on the same track), Song entries keep a long clip's location for all
 its bars. That change belongs to the importer's own work.
@@ -817,23 +869,23 @@ its bars. That change belongs to the importer's own work.
   128-step clip's eight bars in order, the chain's fill every fourth bar, the
   crash once and then silence, 1:2 steps every other pass, FILL steps only in
   the pedal and auto-fill bars, 1ST only in the first pass.
-- `device_check.js`: a v8 round trip; the save time below the artist's wait; a
-  v7 image (this build's layout) and a v6 image migrating.
+- `device_check.js`: a v9 round trip; the save time below the artist's wait; a
+  v8 and a v7 image (this build's layout) and a v6 image migrating.
 
 ## Tests on the host
 
 Fixtures first: before anything changes, images written by today's code are
 committed under `test/fixtures/`: v4, v5 and v6 (made with `-fshort-enums`, as
-the legacy readers expect the RP2040's 459- and 972-byte records) and v7 in the
-RP2040 layout (4,108 bytes a location), each with a note of what it holds. A v7
-image in the host layout is made by the test itself from today's types before
-the change lands, for the frozen-type reader.
+the legacy readers expect the RP2040's 459- and 972-byte records), v7 and v8 in
+the RP2040 layout (4,108 bytes a location), each with a note of what it holds. A
+v7 and a v8 image in the host layout is made by the test itself from today's types before
+the change lands, for the frozen-type readers.
 
 Then, among others: struct sizes on `__arm__`; the pool (allocation, table
 promotion and demotion, freeing on zero, exhaustion leaving everything as it
-was, double and copy refused when short); v8 byte layout against a hand-written
-image, round trip, every validation rule, the capacity refusal; the four
-migrations; playback of 17-512 step clips, a length change while playing, phase
+was, double and copy refused when short); v9 byte layout against a hand-written
+image, round trip, every validation rule, the capacity refusal; the largest
+save (384 rows, 2,048 data blocks) written and loaded; the five migrations; playback of 17-512 step clips, a length change while playing, phase
 join of long loops, a STOP/NEXT clip starting at step 1, Song entries running a
 long clip on; every end action with each quantization, a queue at the same
 boundary, MUTE, SCENE, Song mode and SPP; kind changes; every condition code,
@@ -847,17 +899,36 @@ baseline.
 
 ## Risks
 
-- **RAM** about 232 KB of 256 KiB on the RP2040. `arm-none-eabi-size` after
+- **RAM** about 241 KB of 256 KiB on the RP2040. `arm-none-eabi-size` after
   each phase, recorded in HARDWARE_STATUS.md.
 - **Timer time** with direct reads and conditions: estimated, not measured (no
   board). The relative ELF check guards the code path; the bench measurement
   stays the existing HARDWARE_STATUS item.
 - **Pool use is invisible until full**: hidden bars beyond the length occupy
   blocks. The CLIP screen shows the count; a refused edit says `POOL FULL`.
-- **Downgrade**: older firmware cannot read v8 and falls back to an eight-track
+- **Downgrade**: older firmware cannot read v9 and falls back to an eight-track
   save if one exists; documented.
 - **Probability** draws depend on the seed taken at Start: two runs of a set
   differ on the device, not in the simulator.
+
+## Bench checks, once a board is assembled
+
+No board exists, so these are not steps of the plan. Each compares the build
+before the work with the build after it, on the RP2040, with the jitter probe
+(GPIO 7) on a scope or logic analyser and the firmware's own jitter counters:
+
+1. ISR time at a step boundary with 64 tracks playing, 120 and 300 BPM: the
+   longest pulse stays well under 2.08 ms (one pulse at 300 BPM).
+2. The same at a bar boundary when a SCENE changes all 64 tracks: no longer than
+   an ordinary step.
+3. The same in Song mode with LST steps and 32 one-bar rows ahead, and while rows
+   are inserted at the front of a 384-row song.
+4. MIDI Clock jitter on the wire while a 512-step clip is doubled, cleared and
+   copied during playback.
+5. MIDI input at full rate during those edits: `midi_in_dropped()` stays 0.
+6. The time of SAVE and LOAD with a full pool and a full song; a power cycle, then
+   LOAD.
+7. A real v8 save made by `master`'s firmware on the board loads after the update.
 
 ## Left to the builder
 
@@ -876,8 +947,12 @@ within `advance_song_position()`, within the bounds stated here.
   passages as well as loops, the repeat count, the CLIP screen on selector
   button 16, and explicit clearing. A builder check against the code
   reproduced the hash values, the gate formula and the size budgets, and led
-  to the SCENE rule for idle tracks, the extension mask in v8 and the
+  to the SCENE rule for idle tracks, the extension mask in v9 and the
   freeing question. Verified against the code: the prepared rows built in the timer
   interrupt, the song edits' `memmove`, the free kit-word bits, `uart_getc()`
   dropping UART errors, selector buttons 14 and 15 in use, the importer's v7
   in the simulator's layout.
+- 2026-12-27: revised against `master` 33f0ddd (see "Revision of 2026-12-27"):
+  format v9, the packed song, RAM measured again, the song lookahead out of the
+  edits' lock, v8 as a migration source. Sizes from compiled structs and a
+  firmware build; no code of the design is written.

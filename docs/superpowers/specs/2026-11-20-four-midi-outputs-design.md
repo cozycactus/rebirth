@@ -486,6 +486,14 @@ may use one port.
 
 ### Storage (`flash_storage.c`)
 
+- **Format v10 after the long clips** (note of 2026-12-27): the long-clips design
+  (`2026-11-20-long-clips-design.md`) takes v9 and replaces the pattern records, the
+  song record and the prepared rows this document builds on. If it lands first, as
+  planned, this work writes v10 = its v9 layout with `track_port[64]` (64 bytes)
+  at the end of the fixed part: at most 190,412 of 196,608 bytes; the loader gains
+  v9 as a source; and the port is read with the step in `read_track_step()`, not
+  stored in a prepared row. The rest of this section describes the save on top of
+  v8, for the case that this work lands first.
 - **Format v9** (renumbered 2026-11-25: v8 is the 384-row song chain,
   `2026-11-25-song-chain-384-design.md`) = the three v8 payloads unchanged, then a
   fourth, `uint8_t track_port[NUM_TRACKS]` (64 bytes in one page, the 64 covered by

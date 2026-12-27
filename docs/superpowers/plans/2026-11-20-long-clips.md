@@ -4,22 +4,26 @@
 
 **Goal:** clips of 1-512 steps on all 64 tracks, shown a bar of 16 at a time,
 with loop / stop / go-to ends after N plays, per-step trig conditions and FILL,
-in save format v8.
+in save format v9.
 
 **Architecture:** the dense `pattern_t` step arrays give way to a pool of
 2,048 64-byte blocks; a clip's root names its first bar or a table of its 32
 bars. The timer reads one step word per track and step under `seq_lock`; the
-prepared rows go. v8 is a byte-defined image of the used bars; v7 and v4-v6
+prepared rows go. v9 is a byte-defined image of the used bars; v8, v7 and v4-v6
 migrate through frozen types.
 
 **Tech Stack:** C11, Pico SDK 2.2.0 (RP2040, RP2350), host tests with CMake and
 CTest, the WebAssembly simulator (`sim/`), Node for the simulator checks.
 
+**Revised 2026-12-27** against `master` 33f0ddd: save format v9 with a packed
+song, v8 as a migration source, new RAM bounds, the song lookahead out of the
+edits' lock (the spec's "Revision of 2026-12-27").
+
 **Spec:** `docs/superpowers/specs/2026-11-20-long-clips-design.md`
 
 ## Global Constraints
 
-- Base: `master` at f8a8737 or later; fetch and merge `origin/master` before each phase.
+- Base: `master` at 33f0ddd or later; fetch and merge `origin/master` before each phase.
 - `MAX_CLIP_STEPS` 512, `STEPS_PER_BAR` 16, `CLIP_BARS` 32, `POOL_BLOCKS` 2048 on every build, `BLOCK_NONE` 0xFFFF, `ROOT_TABLE` 0x8000.
 - `step_t` is 4 bytes {note, velocity, flags, cond}, flags bits 4-7 zero; a kit word's condition is in bits 24-31.
 - `block_t` 64 bytes, `clip_t` 8 bytes, `location_t` 458 bytes on `__arm__`; asserted.
@@ -27,8 +31,8 @@ CTest, the WebAssembly simulator (`sim/`), Node for the simulator checks.
 - Gate pulses `(pct * 24 * 5243) >> 19`; no division, no new flash callee on the timer path (relative ELF check against the baseline of Task 0).
 - Positions and lengths are `uint16_t`; "none" is 0xFFFF.
 - "Page" means eight tracks; the 16 steps on the step buttons are a "bar" in code, UI text and docs.
-- Save v8 byte layout exactly as the spec's table; the fixed part is 60,172 bytes; the CRC is v7's `crc32_update` over bytes 256 to the payload end.
-- The RP2040 Release build links after every task, and its RAM (`arm-none-eabi-size -A`, `.data` + `.bss`) goes in each task's commit message: about 241,000 until Task 3, about 196,000 after Task 3 (prepared rows gone), at most 236,000 from Task 4 on (the pool in).
+- Save v9 byte layout exactly as the spec's table; the fixed part is 59,276 bytes and the largest image 190,348 (static assert against `STORE_RESERVED`); a song row is 41 bytes, its locations packed to 5 bits; the CRC is v8's `crc32_update` over bytes 256 to the payload end.
+- The RP2040 Release build links after every task, and its RAM (`arm-none-eabi-size -A`, `.data` + `.bss`) goes in each task's commit message: 251,052 at the base (GCC 13.2.1), about 205,500 after Task 3 (prepared rows gone), at most 246,000 from Task 4 on (the pool in).
 - Header ownership: `include/seq_types.h` (Task 1) holds the shared constants and `track_type_t`, `output_mode_t`, `track_config_t`, `kit_config_t`; `include/clip.h` (Task 2) holds the 4-byte `step_t`, `block_t`, `clip_t`, `location_t`, `clip_store_t` and includes only `seq_types.h`; `include/sequencer.h` includes `seq_types.h`, keeps today's 3-byte `step_t` and `pattern_t` until Task 4, which removes them and includes `clip.h`. Until Task 4 no file includes both `clip.h` and `sequencer.h`, and `src/clip.c` is built into the host tests only.
 - Host tests: `(cd test && cmake --preset host-tests-debug && cmake --build --preset host-tests-debug && ctest --preset host-tests-debug)`, also configured with `-DCMAKE_C_FLAGS=-fshort-enums` as CI does.
 - Firmware: `cmake --preset firmware-release && cmake --build --preset firmware-release`, and `pico2-release`, `revb-rp2354b`.
@@ -50,19 +54,19 @@ CTest, the WebAssembly simulator (`sim/`), Node for the simulator checks.
 ### Task 0: saves written by today's code, as fixtures
 
 **Files:** Create `tools/isr_callees.sh`, `test/isr_callees.baseline`, `test/tools/make_fixtures.c`, `test/fixtures/v4.bin`,
-`v5.bin`, `v6.bin`, `v7-arm.bin`, `test/fixtures/README.md`. Modify
+`v5.bin`, `v6.bin`, `v7-arm.bin`, `v8-arm.bin`, `test/fixtures/README.md`. Modify
 `test/CMakeLists.txt` (a target `make_fixtures`, not run by CTest).
 
-**Interfaces:** Produces the four images at their flash offsets' contents
+**Interfaces:** Produces the five images at their flash offsets' contents
 (header page first) and `README.md` listing what each holds: per location the
 non-empty tracks, lengths (including a `track_length` 0 and a 12-step clip with
-hidden steps 13-16 set), kit words (v6, v7), the song, kit settings.
+hidden steps 13-16 set), kit words (v6-v8), the song (v8: 384 rows, so past row 255), kit settings.
 
-- [ ] Write `make_fixtures.c` from today's types and writers (`flash_storage.c`'s layout and CRC); it asserts `sizeof` 459, 972 and 4,108 for the v5, v6 and v7 records and refuses to run otherwise. Build it with `-fshort-enums` on the host: these records hold only 8- and 32-bit fields and one-byte enums, so the host lays them out as the RP2040 does.
+- [ ] Write `make_fixtures.c`: v8 with `flash_storage_save()` itself; v4-v7 with the byte-level writers `test_storage.c` already has (`write_legacy_image()`, `write_v7_image()`), moved into a header both include; it asserts `sizeof` 459, 972 and 4,108 for the v5, v6 and v7/v8 pattern records and refuses to run otherwise. Build it with `-fshort-enums` on the host: these records hold only 8- and 32-bit fields and one-byte enums, so the host lays them out as the RP2040 does.
 - [ ] Generate the images; write `README.md` from the tool's printout.
-- [ ] Test: the existing `test_storage` loads each image through today's loader and gets the README's contents (`fixtures_v4_v5_v6_v7_load_today`).
+- [ ] Test: the existing `test_storage` loads each image through today's loader and gets the README's contents (`fixtures_v4_to_v8_load_today`; `-fshort-enums` builds, elsewhere skipped with a message).
 - [ ] Create `tools/isr_callees.sh <elf>`: prints the flash functions and division helpers reachable from `sequencer_timer_isr` (from `arm-none-eabi-objdump -d`). Run it on today's `firmware-release` ELF, before any other change, and commit the output as `test/isr_callees.baseline`.
-- [ ] Run the host tests; commit `test: saves v4-v7 written by today's code, and the timer's callee baseline`.
+- [ ] Run the host tests; commit `test: saves v4-v8 written by today's code, and the timer's callee baseline`.
 
 ## Phase 1 — the pool, behaviour unchanged
 
@@ -77,14 +81,15 @@ score stays green.
 
 **Interfaces:** Produces `MAX_CLIP_STEPS`, `STEPS_PER_BAR`, `CLIP_BARS`,
 `POOL_BLOCKS`, `BLOCK_NONE`, `ROOT_TABLE` and the shared types moved into
-`seq_types.h` (see Global Constraints; `MAX_CLIP_STEPS` still unused); `step_v3_t`, `track_config_v7_t` and a `uint8_t`
-end mode inside `pattern_v5_t`, `pattern_v6_t`, `old_song_t`; frozen
-`pattern_v7_t`, `song_v7_t` (copies of today's `pattern_t`, `song_t`) in
-`flash_storage.c`; `uint16_t current_track_step[]`, snapshot `track_step[]`,
+`seq_types.h` (see Global Constraints; `MAX_CLIP_STEPS` still unused); `step_v3_t` and `track_config_v7_t` (its
+enum fields keep the enum of the build, as `old_song_t` and `song_v7_t` do on
+`master`) inside `pattern_v5_t`, `pattern_v6_t`; frozen
+`pattern_v7_t` (today's `pattern_t`, for v7 and v8) and `song_v8_t` (today's
+`song_t`) in `flash_storage.c`; `uint16_t current_track_step[]`, snapshot `track_step[]`,
 `ui.edit_step`, and every display function's step and length arguments as
 `uint16_t`, with 0xFFFF for "none" (`STEPS_PER_PATTERN` as none goes).
 
-- [ ] Test `legacy_types_frozen` (`__arm__` only): `sizeof(step_v3_t)` 3, `track_config_v7_t` 7, `pattern_v7_t` 4,108, `song_v7_t` 16,652.
+- [ ] Size and offset asserts under both enum sizes, keyed on `SHORT_ENUMS` as `master` does: `step_v3_t` 3; `track_config_v7_t` 7 / 16; `pattern_v7_t` 4,108 / 4,684; `song_v7_t` 16,652 / 16,660; `song_v8_t` 26,124 / 26,132.
 - [ ] Test `fixtures_still_load` over Task 0's images.
 - [ ] Test `playhead_none_is_ffff`: a stopped track's snapshot step is 0xFFFF.
 - [ ] Implement; replace every `STEPS_PER_PATTERN` by `STEPS_PER_BAR` or the literal 16 of a frozen type; run the host tests, the three firmware builds and `sim/check.sh`; commit `refactor: frozen legacy types, 16-bit positions`.
@@ -112,7 +117,7 @@ Allocation and freeing are internal; operations needing blocks take them all
 first and publish last (the publish is a plain write here; Task 4 wraps it in
 `seq_lock`). `clip.c` and `test_clip.c` include `clip.h` only.
 
-- [ ] Tests: `sizes_on_arm` (4, 64, 8, 458; store 162,624 + 4); `fresh_store_is_empty` (free 2,048); `first_note_allocates_bar0_root`; `note_in_bar3_promotes_to_table` (2 blocks used; bar 0 kept); `zeroing_a_bar_frees_it`; `table_demotes_when_only_bar0_left`; `kit_layer_independent` (track 1 note and kit roots apart); `double_17_to_34_copies_both_layers_and_conds`; `halve_frees_bars_beyond` (300 steps → 150: bars 10-18 freed, steps 151-160 of bar 9 kept); `clear_frees_both_layers_keeps_length_and_end`; `switched_off_steps_keep_their_bar` (all 16 steps of bar 2 off: the block stays, notes come back on); `copy_takes_end_plays_target`; `pool_exhaustion_changes_nothing` (fill the pool, then `clip_set_step` in a new bar, `clip_double`, `clip_copy`: each false; snapshot of the store byte-equal before and after — Review Focus 1); `free_list_survives_random_ops` (10,000 seeded operations, the free count always equals 2,048 minus reachable blocks, no block reachable twice).
+- [ ] Tests: `sizes_on_arm` (4, 64, 8, 458; store 162,624 + 4 = 162,628); `fresh_store_is_empty` (free 2,048); `first_note_allocates_bar0_root`; `note_in_bar3_promotes_to_table` (2 blocks used; bar 0 kept); `zeroing_a_bar_frees_it`; `table_demotes_when_only_bar0_left`; `kit_layer_independent` (track 1 note and kit roots apart); `double_17_to_34_copies_both_layers_and_conds`; `halve_frees_bars_beyond` (300 steps → 150: bars 10-18 freed, steps 151-160 of bar 9 kept); `clear_frees_both_layers_keeps_length_and_end`; `switched_off_steps_keep_their_bar` (all 16 steps of bar 2 off: the block stays, notes come back on); `copy_takes_end_plays_target`; `pool_exhaustion_changes_nothing` (fill the pool, then `clip_set_step` in a new bar, `clip_double`, `clip_copy`: each false; snapshot of the store byte-equal before and after — Review Focus 1); `free_list_survives_random_ops` (10,000 seeded operations, the free count always equals 2,048 minus reachable blocks, no block reachable twice).
 - [ ] Implement in `src/clip.c` (no Pico SDK calls; pure C, built for host and firmware).
 - [ ] Run the host tests; commit `feat: block pool and clip store`.
 
@@ -129,7 +134,7 @@ inside one `seq_lock` section; `static uint8_t gate_pulses_for(uint8_t pct)`.
 Task 4 changes only the body of `read_track_step()`.
 
 - [ ] Tests: `gate_formula_matches_division` (10-100); `direct_read_plays_as_before` (the existing playback tests unchanged and green); `shortened_between_sections_never_plays_hidden_step`; `kind_change_releases_old_kind`; `edit_heard_next_occurrence`.
-- [ ] Implement; check the ELF: no line of `tools/isr_callees.sh` output that is not in `test/isr_callees.baseline`; RAM about 196,000.
+- [ ] Implement; check the ELF: no line of `tools/isr_callees.sh` output that is not in `test/isr_callees.baseline`; RAM about 205,500.
 - [ ] Run everything; commit `perf: the timer reads one step per track; prepared rows removed`.
 
 ### Task 4: the firmware on the clip store
@@ -137,7 +142,8 @@ Task 4 changes only the body of `read_track_step()`.
 **Files:** Modify `include/sequencer.h`, `src/shared_state.c`, `src/pattern.c`,
 `src/sequencer.c`, `src/ui.c`, `src/session.c`, `src/kit.c`, `src/song.c`,
 `src/flash_storage.c`, `src/display.c`, `CMakeLists.txt` (`src/clip.c` into the
-firmware), `sim/core/sim_main.c`, `sim/core/sim_api.h`, `test/*.c`.
+firmware), `sim/core/sim_main.c`, `sim/core/sim_api.h`, `tools/midi_density_probe/density_probe.c`
+(it writes `g_seq.patterns` directly), `test/*.c`.
 
 **Interfaces:** Consumes Tasks 2 and 3. `sequencer.h` drops its 3-byte `step_t`
 and `pattern_t` and includes `clip.h`; `sequencer_state_t` holds a
@@ -145,34 +151,37 @@ and `pattern_t` and includes `clip.h`; `sequencer_state_t` holds a
 names as thin wrappers where callers remain (`pattern_get_track_length()`
 returns `uint16_t`). Every write path takes `seq_lock` around the publish
 only. `read_track_step()` reads through the store (root, table entry, word).
-The v7 save stays: it serializes the store into `pattern_v7_t` records page by
+The v8 save stays: it serializes the store into `pattern_v7_t` records page by
 page (bar 0 of each layer, `track_length` = length; lengths are ≤ 16 in this
 phase). `sim_dbg_step()` and `sim_dbg_kit_step()` read through the store.
 
-- [ ] Test `v7_round_trip_through_store` (save, clear, load: every field equal).
-- [ ] Check: RAM ≤ 236,000 (expect about 227,000); the ELF check still passes.
+- [ ] Test `v8_round_trip_through_store` (save, clear, load: every field equal).
+- [ ] Check: RAM ≤ 246,000 (expect about 237,000); the ELF check still passes.
 - [ ] Implement; run the host tests (both enum sizes), the firmware builds and `sim/check.sh`; commit `refactor: the sequencer stores clips in the block pool`.
 
-### Task 5: save format v8 and migration
+### Task 5: save format v9 and migration
 
 **Files:** Modify `src/flash_storage.c`, `include/flash_storage.h`,
-`test/test_storage.c`, `sim/test/device_check.js`, `README.md`.
+`test/test_storage.c`, `sim/test/device_check.js`, `sim/test/midi_clips_check.js`,
+`README.md`, `ARCHITECTURE.md` (Storage).
 
-**Interfaces:** Consumes Tasks 1-4. `#define VERSION 8u`; `flash_load_t` gains
+**Interfaces:** Consumes Tasks 1-4. `#define VERSION 9u`; `flash_load_t` gains
 `FLASH_LOAD_POOL_FULL` (RAM untouched; the UI shows `POOL FULL`). Pure
-functions for the tests: `size_t v8_serialize(const sequencer_state_t *, void (*sink)(const uint8_t *page, void *ctx), void *ctx)` (whole pages,
-header last), `bool v8_validate(const uint8_t *image, size_t len, uint16_t *blocks_needed)`,
-`bool v8_load(const uint8_t *image, sequencer_state_t *)`,
-`bool v7_migrate(const uint8_t *image, sequencer_state_t *)`,
+functions for the tests: `size_t v9_serialize(const sequencer_state_t *, void (*sink)(const uint8_t *page, void *ctx), void *ctx)` (whole pages,
+header last), `bool v9_validate(const uint8_t *image, size_t len, uint16_t *blocks_needed)`,
+`bool v9_load(const uint8_t *image, sequencer_state_t *)`,
+`bool v8_v7_migrate(const uint8_t *image, sequencer_state_t *)` (one path, the song by its own record),
+`void song_row_pack(uint8_t out[41], const song_entry_t *)`, `void song_row_unpack(song_entry_t *, const uint8_t in[41])`,
 `bool legacy_migrate(const uint8_t *image, sequencer_state_t *)` (v4-v6).
-The probe order is v8, v7, the eight-track slot.
+The probe order is v9, v8, v7, the eight-track slot.
 
-- [ ] Test `v8_layout_matches_spec`: a hand-written image (one location name, one 20-step clip with bars 0 and 1, one kit bar on track 1, a two-entry song) at the spec's offsets loads; serializing it back gives the same bytes; the fixed part is 60,172 bytes.
-- [ ] Tests: `v8_round_trip`; one test per validation rule (length 0 and 513, end 3, plays 0 and 100, target 32, reserved byte, a non-zero extension mask, mask count mismatch, note 128, flag bit 4, unknown condition, AC 2, kit mask on track 9, three kit tracks, bad CRC) each refused with RAM unchanged.
-- [ ] Tests: `v7_arm_fixture_migrates` (Task 0's `v7-arm.bin`; runs where `sizeof(pattern_v7_t) == 4108`, i.e. the `-fshort-enums` host build CI runs; elsewhere skipped with a message); `v7_host_image_migrates` (an image built here with `pattern_v7_t`); `v4_v5_v6_fixtures_migrate`; `v7_default_length_and_hidden_steps` (Review Focus 4); `v7_needing_2049_blocks_refused` (`FLASH_LOAD_POOL_FULL`, RAM unchanged).
-- [ ] `device_check.js`: a v8 round trip, the save time under 2.5 s, a v7 image in the simulator's layout and the v6 fixture migrating.
+- [ ] Test `v9_layout_matches_spec`: a hand-written image (one location name, one 20-step clip with bars 0 and 1, one kit bar on track 1, a two-entry song) at the spec's offsets loads; serializing it back gives the same bytes; the fixed part is 59,276 bytes.
+- [ ] Tests: `song_row_packing` (every location value on every track, a row written by hand, repeats 255); `v9_largest_save_fits` (384 rows and 2,048 data blocks: 190,348 bytes, saved, loaded, equal); `v9_round_trip`; one test per validation rule (length 0 and 513, end 3, plays 0 and 100, target 32, reserved byte, a non-zero extension mask, mask count mismatch, note 128, flag bit 4, unknown condition, AC 2, kit mask on track 9, three kit tracks, song length 385, a non-zero row past the song, bad CRC) each refused with RAM unchanged.
+- [ ] Tests: `v7_and_v8_arm_fixtures_migrate` (Task 0's `v7-arm.bin`, `v8-arm.bin`; run where `sizeof(pattern_v7_t) == 4108`, i.e. the `-fshort-enums` host build CI runs; elsewhere skipped with a message); `v7_and_v8_host_images_migrate` (images built here with `pattern_v7_t`); `v4_v5_v6_fixtures_migrate`; `v7_default_length_and_hidden_steps` (Review Focus 4); `v7_needing_2049_blocks_refused` (`FLASH_LOAD_POOL_FULL`, RAM unchanged).
+- [ ] `device_check.js`: a v9 round trip, the save time under 2.5 s, a v8 and a v7 image in the simulator's layout and the v6 fixture migrating.
+- [ ] `midi_clips_check.js`: `midi_clips.js` stays (its v8 and v7 images load through the migration); section 1 checks its layout by loading an image, and the firmware's own saves are read back as v9, the song unpacked.
 - [ ] Implement; README: the update path (LOAD before SAVE), downgrade falls back to the eight-track save.
-- [ ] Run everything; commit `feat: save format v8 with migration from v7 and v4-v6`.
+- [ ] Run everything; commit `feat: save format v9 with migration from v8, v7 and v4-v6`.
 
 ## Phase 2 — long clips
 
@@ -299,11 +308,11 @@ check and before the next step is read. `sim_dbg_clip_end()`, `sim_dbg_pass()`,
 `bool cond_code_valid(uint8_t)`. `kit.h`: `kit_word_cond(uint32_t)`,
 `kit_word_with_cond(uint32_t, uint8_t)`; every lane mask uses `0x00FFFFFF`.
 Transport `uint8_t song_change_bars[NUM_TRACKS]`, computed in
-`advance_song_position()` and by song edits. The validator (Task 5) accepts
+`advance_song_position()`; a song edit sets `song_change_stale` under its lock and the timer computes it again at the next step boundary, comparing rows by words. The validator (Task 5) accepts
 known codes from here on.
 
 - [ ] Tests (`test_condition`): every code; the six golden hash values and the 4,962-of-10,000 count; `a_b_by_pass_mod`; `fill_every_4_bars_4_8_12`; `fill_phase_is_global_not_clip`.
-- [ ] Tests (`test_playback`): `false_condition_is_rest_after_slide`, `_after_tie`, `_after_flam`; `lst_under_bar_beat_step_track_loop`; `lst_at_end_action` (STOP after 2: LST steps play in the second pass only); `lst_song_mode_32_bar_horizon` (a 512-step clip whose location changes after 32 bars; a run of 0-repeat entries); `lst_queue_to_playing_location_is_no_change`; `lst_never_under_step`; `kit_condition_in_word_bits`; `type_change_keeps_both_layers_and_conds` (Review Focus 5).
+- [ ] Tests (`test_playback`): `false_condition_is_rest_after_slide`, `_after_tie`, `_after_flam`; `lst_under_bar_beat_step_track_loop`; `lst_at_end_action` (STOP after 2: LST steps play in the second pass only); `lst_song_mode_32_bar_horizon` (a 512-step clip whose location changes after 32 bars; a run of 383 0-repeat rows); `lst_after_a_live_song_edit` (insert, remove and move while playing: right at the very next step); `lst_queue_to_playing_location_is_no_change`; `lst_never_under_step`; `kit_condition_in_word_bits`; `type_change_keeps_both_layers_and_conds` (Review Focus 5).
 - [ ] Implement; check the ELF against the baseline; run everything; commit `feat: per-step trig conditions`.
 
 ### Task 15: FILL from the pedal and the FILL mode
@@ -348,7 +357,7 @@ and drops a byte with OE, BE, PE or FE, counting it in `midi_in_dropped()`;
 **Files:** Modify `README.md`, `ARCHITECTURE.md`, `HARDWARE_STATUS.md`.
 
 - [ ] `README.md`: bars, the pad overview, the CLIP screen, clip ends, conditions, FILL, the pool and `POOL FULL`, the update path and downgrade.
-- [ ] `ARCHITECTURE.md`: the clip store and pool, the direct step read, the lock rules for allocating and freeing, v8.
+- [ ] `ARCHITECTURE.md`: the clip store and pool, the direct step read, the lock rules for allocating and freeing, v9.
 - [ ] `HARDWARE_STATUS.md`: RAM after the work (`arm-none-eabi-size`), the ISR callee check, the existing bench items unchanged.
 - [ ] The pull request lists the changes for `docs/manual-ru.md` (not in git) for the owner.
 - [ ] Commit `docs: long clips, clip ends and conditions`.
