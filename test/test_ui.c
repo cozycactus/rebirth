@@ -2503,6 +2503,33 @@ static void tap_step(uint8_t index) {
     release_step(index);
 }
 
+// With no block free a step in an empty clip, a kit press and a copy change nothing
+// and say so; a step in a bar already stored still goes in.
+static void test_full_pool_refuses_edits_and_says_so(void) {
+    enter_pattern_view();
+    pattern_set_step(0, 0, 0, 60, 100, STEP_FLAG_ACTIVE);
+    make_kit(1);
+    for (uint16_t n = 0; clip_pool_free(&g_seq.store); n++) {
+        CHECK(n < 24 * NUM_TRACKS * CLIP_BARS);
+        const uint16_t track = n / CLIP_BARS % NUM_TRACKS, location = 8 + n / CLIP_BARS / NUM_TRACKS;
+        const bool ok = clip_set_step(&g_seq.store, (uint8_t)location, (uint8_t)track,
+                                      n % CLIP_BARS * STEPS_PER_BAR, (step_t){60, 100, STEP_FLAG_ACTIVE, 0});
+        CHECK(ok || clip_pool_free(&g_seq.store) == 1);
+    }
+    tap_step(4);
+    CHECK(ui.notify_msg[0] == '\0' && (STEP(0, 4).flags & STEP_FLAG_ACTIVE));
+    memcpy(&store_before, &g_seq.store, sizeof(store_before));
+    copy_clip(0, 0, 3);
+    CHECK(strcmp(ui.notify_msg, "POOL FULL") == 0);
+    ui.notify_msg[0] = '\0';
+    press_kit_step((session_focus_t){1, 0, KIT_LANE_CH}, 2);
+    CHECK(strcmp(ui.notify_msg, "POOL FULL") == 0);
+    ui.notify_msg[0] = '\0';
+    toggle_steps(2, 0, 1u << 7);
+    CHECK(strcmp(ui.notify_msg, "POOL FULL") == 0);
+    CHECK(memcmp(&store_before, &g_seq.store, sizeof(store_before)) == 0);
+}
+
 static void test_kit_step_cycles_on_release(void) {
     make_kit(1);
     focus_lane(1, 0, LANE_SD);
@@ -5675,6 +5702,7 @@ int main(int argc, char **argv) {
     RUN(test_long_press_begun_on_another_screen_is_dropped);
     RUN(test_second_held_step_does_not_toggle_in_the_editor);
     RUN(test_play_pressed_during_panic_does_not_fire_after_it);
+    RUN(test_full_pool_refuses_edits_and_says_so);
     RUN(test_step_held_through_save_or_load_does_not_mute);
     RUN(test_load_of_the_old_save_says_so);
     RUN(test_kit_step_cycles_on_release);

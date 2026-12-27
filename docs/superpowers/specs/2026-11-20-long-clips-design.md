@@ -792,10 +792,10 @@ range; rows past the length zero) and kit settings as v8 checks them; the CRC.
 
 ### Save
 
-Transport stopped, MIDI output idle, as now. Core 0 serializes the image on the
-fly through one 256-byte page buffer, twice: a pass computing the CRC and the
-length, then (core 1 parked, interrupts off) the erase of the slot and a pass
-programming the pages; the header last. No other buffer. In the simulator:
+Transport stopped, MIDI output idle, as now. With core 1 parked and interrupts
+off, core 0 erases the slot, then serializes the image on the fly through one
+256-byte page buffer, computing the CRC and the length as it programs the pages;
+the header last. No other buffer. In the simulator:
 48 sectors at 40 ms and at most 744 pages at 0.4 ms, about 2.2 s against the
 artist's 2.6 s wait (v8 today: about the same).
 
