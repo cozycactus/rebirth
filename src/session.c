@@ -40,7 +40,7 @@ void session_next_bank(void) {
 // Patterns are written by Core 0 only: the type is read without a lock.
 session_focus_t session_get_focus(void) {
     session_focus_t focus = {focus_track, focus_location, 0};
-    if (kit_is_cell(&g_seq.patterns[focus_location], focus_track)) {
+    if (kit_is_cell(&g_seq.store.locations[focus_location], focus_track)) {
         focus.lane = kit_lane[focus_track];
     }
     return focus;
@@ -98,7 +98,7 @@ void session_move_focus(int8_t detents) {
     for (uint8_t t = 0; t < NUM_TRACKS; t++) {
         edited[t] = t == focus_track ? focus_location : queued_or_current(&snap, t);
     }
-    track_mask_t kit_mask = kit_cell_mask(g_seq.patterns, edited);
+    track_mask_t kit_mask = kit_cell_mask(g_seq.store.locations, edited);
 
     uint8_t track = focus_track;
     uint8_t lane = session_get_focus().lane;

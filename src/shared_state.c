@@ -20,3 +20,7 @@ void __not_in_flash_func(seq_unlock)(uint32_t irq_state) {
     if (!g_seq.spinlock_ready) return;
     spin_unlock(spin_lock_instance(g_seq.spinlock_num), irq_state);
 }
+
+// clip.c's lock: the timer reads the clip store under seq_lock.
+uint32_t clip_lock(void) { return seq_lock(); }
+void clip_unlock(uint32_t state) { seq_unlock(state); }

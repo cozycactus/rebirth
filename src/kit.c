@@ -79,34 +79,25 @@ const char *kit_lane_name(uint8_t lane) {
     return lane < KIT_LANES ? lane_names[lane] : "??";
 }
 
-bool kit_cell_has_clip(const uint32_t steps[STEPS_PER_PATTERN], uint8_t length) {
-    if (length > STEPS_PER_PATTERN) length = STEPS_PER_PATTERN;
-    for (uint8_t s = 0; s < length; s++) {
-        // Bits 2..23 are the voice lanes; AC (bits 0..1) alone is not a clip.
-        if (steps[s] & 0x00FFFFFCu) return true;
-    }
-    return false;
+bool kit_is_cell(const location_t *l, uint8_t track) {
+    return track < KIT_TRACK_SLOTS && l->tracks[track].type == TRACK_TYPE_KIT;
 }
 
-bool kit_is_cell(const pattern_t *p, uint8_t track) {
-    return track < KIT_TRACK_SLOTS && p->tracks[track].type == TRACK_TYPE_KIT;
-}
-
-track_mask_t kit_cell_mask(const pattern_t *patterns, const uint8_t location[NUM_TRACKS]) {
+track_mask_t kit_cell_mask(const location_t *locations, const uint8_t location[NUM_TRACKS]) {
     track_mask_t mask = 0;
     for (uint8_t t = 0; t < NUM_TRACKS; t++) {
-        if (location[t] < MAX_PATTERNS && kit_is_cell(&patterns[location[t]], t)) {
+        if (location[t] < MAX_PATTERNS && kit_is_cell(&locations[location[t]], t)) {
             mask |= TRACK_BIT(t);
         }
     }
     return mask;
 }
 
-track_mask_t kit_track_mask(const pattern_t *patterns, uint8_t count) {
+track_mask_t kit_track_mask(const location_t *locations, uint8_t count) {
     track_mask_t mask = 0;
     for (uint8_t i = 0; i < count; i++) {
         for (uint8_t t = 0; t < NUM_TRACKS; t++) {
-            if (kit_is_cell(&patterns[i], t)) mask |= TRACK_BIT(t);
+            if (kit_is_cell(&locations[i], t)) mask |= TRACK_BIT(t);
         }
     }
     return mask;
@@ -117,10 +108,10 @@ char kit_value_glyph(uint8_t value) {
     return glyph[value & 3u];
 }
 
-void kit_lane_glyphs(const uint32_t steps[STEPS_PER_PATTERN], uint8_t lane, uint8_t length,
-                     char out[STEPS_PER_PATTERN + 1]) {
-    for (uint8_t s = 0; s < STEPS_PER_PATTERN; s++) {
+void kit_lane_glyphs(const uint32_t steps[STEPS_PER_BAR], uint8_t lane, uint8_t length,
+                     char out[STEPS_PER_BAR + 1]) {
+    for (uint8_t s = 0; s < STEPS_PER_BAR; s++) {
         out[s] = s < length ? kit_value_glyph(kit_get(steps[s], lane)) : ' ';
     }
-    out[STEPS_PER_PATTERN] = '\0';
+    out[STEPS_PER_BAR] = '\0';
 }

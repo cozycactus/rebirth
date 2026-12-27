@@ -59,7 +59,7 @@ typedef struct {
     uint16_t step_gestures;         // steps pressed on this screen, still held
     uint16_t select_short_pending;
     uint16_t step_short_pending;    // SESSION, kit in PATTERN_VIEW: acted on at release
-    session_focus_t step_cell[STEPS_PER_PATTERN]; // cell and lane focused at each press
+    session_focus_t step_cell[STEPS_PER_BAR]; // cell and lane focused at each press
 
     // PATTERN_VIEW
     uint8_t selected_track;         // 0–7
@@ -73,7 +73,7 @@ typedef struct {
     uint16_t grid_enc_long_done[NUM_ENCODERS];  // Targets that already got that button's long press
 
     // STEP_EDIT
-    uint8_t edit_step;              // 0–15
+    uint16_t edit_step;             // 0–15
     ui_mode_t step_edit_return;     // Screen the step editor was opened from
     uint8_t kit_cursor;             // KIT_STEP_EDIT: lane under the cursor
 
@@ -171,10 +171,11 @@ static inline int8_t clamp_i8(int16_t val, int16_t lo, int16_t hi) {
     return (int8_t)val;
 }
 
-static uint8_t clamp_pattern_length(uint8_t len) {
+// The steps of a clip the 16 step buttons reach.
+static uint8_t clamp_pattern_length(uint16_t len) {
     if (len < 1) return 1;
-    if (len > STEPS_PER_PATTERN) return STEPS_PER_PATTERN;
-    return len;
+    if (len > STEPS_PER_BAR) return STEPS_PER_BAR;
+    return (uint8_t)len;
 }
 
 // Short-press-on-release detector. Keys pressed within `mask` wait in *pending
@@ -224,27 +225,43 @@ static void drop_mute_hold(void) {
     ui.mute_group_target = 0;
 }
 
-// Toggles one step. A SYNTH step that is switched on with no stored note
-// takes the track's last note: seeded after pattern_toggle_step(), which
-// writes C4 over a note of 0, so a last note of 0 survives.
-static void toggle_step(pattern_t *pat, uint8_t track, uint8_t step) {
-    step_t *st = &pat->steps[track][step];
-    bool seed = pat->tracks[track].type == TRACK_TYPE_SYNTH &&
-                !(st->flags & STEP_FLAG_ACTIVE) && st->note == 0;
-    pattern_toggle_step(pat, track, step);
-    if (seed) st->note = ui.last_note[track];
+static void show_notify(const char *msg);
+
+// Every edit of a clip passes its result through here: one the block pool has no
+// room for changes nothing, and says so.
+static bool stored(bool ok) {
+    if (!ok) show_notify("POOL FULL");
+    return ok;
+}
+
+static const track_config_t *cell_config(uint8_t location, uint8_t track) {
+    return &g_seq.store.locations[location].tracks[track];
+}
+
+// One step switched on or off. A SYNTH step that is switched on with no stored
+// note takes the track's last note, set after pattern_toggled_step(), which
+// gives C4 for a note of 0, so a last note of 0 survives.
+static step_t toggled_step(uint8_t location, uint8_t track, step_t st) {
+    const track_config_t *config = cell_config(location, track);
+    bool seed = config->type == TRACK_TYPE_SYNTH && !(st.flags & STEP_FLAG_ACTIVE) && st.note == 0;
+    st = pattern_toggled_step(st, config);
+    if (seed) st.note = ui.last_note[track];
+    return st;
+}
+
+static bool toggle_step(uint8_t location, uint8_t track, uint8_t step) {
+    step_t st = clip_get_step(&g_seq.store, location, track, step);
+    return stored(clip_set_step(&g_seq.store, location, track, step,
+                                toggled_step(location, track, st)));
 }
 
 // Toggles the steps in `mask` of one track at one location and refreshes its
-// playback. Takes seq_lock: call with no lock held.
+// playback. The store takes seq_lock: call with no lock held.
 static void toggle_steps(uint8_t track, uint8_t location, uint16_t mask) {
     if (!mask) return;
-    uint32_t lock_state = seq_lock();
-    pattern_t *pat = &g_seq.patterns[location];
-    for (uint8_t s = 0; s < STEPS_PER_PATTERN; s++) {
-        if (mask & (1u << s)) toggle_step(pat, track, s);
+    for (uint8_t s = 0; s < STEPS_PER_BAR; s++) {
+        if (mask & (1u << s)) toggle_step(location, track, s);
     }
-    seq_unlock(lock_state);
     sequencer_refresh_track_playback(track, location);
 }
 
@@ -337,23 +354,21 @@ static void midi_in_cell(uint8_t *track, uint8_t *location) {
     *location = g_seq.active_pattern[*track];
 }
 
-// Writes a key into the steps in `mask`: one lock, then the playback refresh. A step that
+// Writes a key into the steps in `mask`, then refreshes the playback. A step that
 // is off is switched on first when `activate` (Pattern view), as with the encoders. A
 // DRUM step keeps its stored note. A pad key has no velocity of its own, so it passes
 // set_velocity false and leaves the step's velocity as it is.
 static void write_key_to_steps(uint8_t track, uint8_t location, uint16_t mask, bool activate,
                                uint8_t note, uint8_t velocity, bool set_velocity) {
-    uint32_t lock_state = seq_lock();
-    pattern_t *pat = &g_seq.patterns[location];
-    bool synth = pat->tracks[track].type == TRACK_TYPE_SYNTH;
-    for (uint8_t s = 0; s < STEPS_PER_PATTERN; s++) {
+    bool synth = cell_config(location, track)->type == TRACK_TYPE_SYNTH;
+    for (uint8_t s = 0; s < STEPS_PER_BAR; s++) {
         if (!(mask & (1u << s))) continue;
-        step_t *st = &pat->steps[track][s];
-        if (activate && !(st->flags & STEP_FLAG_ACTIVE)) toggle_step(pat, track, s);
-        if (synth) st->note = note;
-        if (set_velocity) st->velocity = velocity;
+        step_t st = clip_get_step(&g_seq.store, location, track, s);
+        if (activate && !(st.flags & STEP_FLAG_ACTIVE)) st = toggled_step(location, track, st);
+        if (synth) st.note = note;
+        if (set_velocity) st.velocity = velocity;
+        stored(clip_set_step(&g_seq.store, location, track, s, st));
     }
-    seq_unlock(lock_state);
     sequencer_refresh_track_playback(track, location);
 }
 
@@ -373,7 +388,7 @@ static bool handle_midi_event(const midi_in_event_t *event, const step_buttons_t
 
     uint8_t track, location;
     midi_in_cell(&track, &location);
-    const track_config_t *config = &g_seq.patterns[location].tracks[track];
+    const track_config_t *config = cell_config(location, track);
     bool sounded = thru_note_on(event->note, config->midi_channel, event->velocity);
     if (config->type == TRACK_TYPE_KIT) return sounded;
     if (config->type == TRACK_TYPE_SYNTH) ui.last_note[track] = event->note;
@@ -416,22 +431,19 @@ static void handle_midi_input(const step_buttons_t *steps) {
 
 // Patterns are written by Core 0 only: the panel reads them without a lock.
 static bool is_kit(session_focus_t cell) {
-    return kit_is_cell(&g_seq.patterns[cell.location], cell.track);
+    return kit_is_cell(&g_seq.store.locations[cell.location], cell.track);
 }
 
 static uint16_t steps_within_length(uint8_t track, uint8_t location) {
-    uint8_t len = clamp_pattern_length(
-        pattern_get_track_length(&g_seq.patterns[location], track));
+    uint8_t len = clamp_pattern_length(pattern_get_track_length(location, track));
     return (uint16_t)((1u << len) - 1u);
 }
 
 // Presses step `step` of a kit lane (kit_press) and refreshes its playback.
-// Takes seq_lock: call with no lock held.
+// The store takes seq_lock: call with no lock held.
 static void press_kit_step(session_focus_t cell, uint8_t step) {
-    uint32_t lock_state = seq_lock();
-    uint32_t *word = &g_seq.patterns[cell.location].kit_steps[cell.track][step];
-    *word = kit_press(*word, cell.lane);
-    seq_unlock(lock_state);
+    uint32_t word = clip_get_kit(&g_seq.store, cell.location, cell.track, step);
+    stored(clip_set_kit(&g_seq.store, cell.location, cell.track, step, kit_press(word, cell.lane)));
     sequencer_refresh_track_playback(cell.track, cell.location);
 }
 
@@ -442,13 +454,13 @@ static void press_kit_step(session_focus_t cell, uint8_t step) {
 // act on release.
 static uint16_t handle_bound_steps(session_focus_t cell, uint16_t bind,
                                    const step_buttons_t *steps) {
-    for (uint8_t s = 0; s < STEPS_PER_PATTERN; s++) {
+    for (uint8_t s = 0; s < STEPS_PER_BAR; s++) {
         if (steps->pressed & bind & (1u << s)) ui.step_cell[s] = cell;
     }
     uint16_t long_presses;
     uint16_t short_releases = take_short_releases(&ui.step_short_pending, steps,
                                                   bind, &long_presses);
-    for (uint8_t s = 0; s < STEPS_PER_PATTERN; s++) {
+    for (uint8_t s = 0; s < STEPS_PER_BAR; s++) {
         if (!(short_releases & (1u << s))) continue;
         session_focus_t bound = ui.step_cell[s];
         if (is_kit(bound)) {
@@ -545,12 +557,11 @@ static int find_copy_source(uint8_t track, uint8_t target_row, uint32_t now) {
 }
 
 // Copies the clip of `track` at `src` over `dst` and refreshes the target's
-// playback. Takes seq_lock: call with no lock held. The transport is not
-// touched; in the Session view the focus moves to the copy.
+// playback. The store takes seq_lock: call with no lock held. The transport is
+// not touched; in the Session view the focus moves to the copy. A copy the pool
+// has no room for changes nothing.
 static void copy_clip(uint8_t track, uint8_t src, uint8_t dst) {
-    uint32_t lock_state = seq_lock();
-    pattern_copy_track(&g_seq.patterns[dst], &g_seq.patterns[src], track);
-    seq_unlock(lock_state);
+    if (!stored(clip_copy(&g_seq.store, track, src, dst))) return;
     sequencer_refresh_track_playback(track, dst);
     if (ui.mode == UI_SESSION) session_set_focus(track, dst);
     char msg[17];
@@ -571,9 +582,8 @@ static void copy_clip(uint8_t track, uint8_t src, uint8_t dst) {
 static void update_pad_keys(const step_buttons_t *steps) {
     uint8_t track = ui.selected_track;
     uint8_t location = g_seq.active_pattern[track];
-    const pattern_t *cell = &g_seq.patterns[location];
     uint16_t mask = 0;
-    if (cell->tracks[track].type == TRACK_TYPE_SYNTH) {
+    if (cell_config(location, track)->type == TRACK_TYPE_SYNTH) {
         if (ui.mode == UI_PATTERN_VIEW) {
             mask = (uint16_t)(ui.grid_hold & steps->held);
         } else if (ui.mode == UI_STEP_EDIT) {
@@ -587,9 +597,9 @@ static void update_pad_keys(const step_buttons_t *steps) {
         while (!(mask & (1u << step))) step++;
     }
     if (on && !ui.pad_keys_on) {
-        const step_t *st = &cell->steps[track][step];
-        uint8_t reference = (st->flags & STEP_FLAG_ACTIVE) || st->note ? st->note
-                                                                      : ui.last_note[track];
+        const step_t st = clip_get_step(&g_seq.store, location, track, step);
+        uint8_t reference = (st.flags & STEP_FLAG_ACTIVE) || st.note ? st.note
+                                                                     : ui.last_note[track];
         int base = 12 * (reference / 12 - 1);
         ui.pad_keys_base = (uint8_t)(base < 0 ? 0 : base > 72 ? 72 : base);
     }
@@ -849,7 +859,7 @@ static void target_focus(session_focus_t focus) {
 
 // The kit step editor on `step` of the selected track's active cell, the lane
 // cursor on `lane`; VALUE press returns to `from`.
-static void open_kit_editor(uint8_t step, uint8_t lane, ui_mode_t from) {
+static void open_kit_editor(uint16_t step, uint8_t lane, ui_mode_t from) {
     ui.edit_step = step;
     ui.kit_cursor = lane;
     ui.step_edit_return = from;
@@ -859,7 +869,7 @@ static void open_kit_editor(uint8_t step, uint8_t lane, ui_mode_t from) {
 // The first long-pressed step opens an editor on the cell and lane it was bound
 // to at its press: the kit step editor on a kit cell, else the note editor.
 static void open_editor_on_long_press(uint16_t long_presses, ui_mode_t from) {
-    for (uint8_t s = 0; s < STEPS_PER_PATTERN; s++) {
+    for (uint8_t s = 0; s < STEPS_PER_BAR; s++) {
         if (!(long_presses & (1u << s))) continue;
         session_focus_t cell = ui.step_cell[s];
         target_focus(cell);
@@ -958,7 +968,7 @@ static bool turned(encoder_turn_t turn) {
 // TRACK in the Pattern view: walks the stops of the tracks' active patterns, a
 // kit's lanes included; the lane reached is the kit track's remembered one.
 static void walk_pattern_view(int8_t detents) {
-    track_mask_t kit_mask = kit_cell_mask(g_seq.patterns, g_seq.active_pattern);
+    track_mask_t kit_mask = kit_cell_mask(g_seq.store.locations, g_seq.active_pattern);
     uint8_t track = ui.selected_track;
     uint8_t lane = session_kit_lane(track);
     session_walk_stops(&track, &lane, detents, kit_mask);
@@ -1043,27 +1053,29 @@ static bool apply_step_edit(step_t *st, int8_t e1_amount, int8_t e2_amount,
 // For every step in mask: activate it if inactive, then apply_step_edit().
 // Returns true if any step changed; an activation counts. A turn that changed
 // a note on a SYNTH track makes the lowest target's resulting note the track's
-// last note. Caller holds seq_lock().
-static bool edit_held_steps(pattern_t *pat, uint8_t track, uint16_t mask,
+// last note. Steps the pool has no room for stay as they were.
+static bool edit_held_steps(uint8_t location, uint8_t track, uint16_t mask,
                             int8_t e1_amount, int8_t e2_amount,
                             button_event_t e1b, button_event_t e2b) {
     bool changed = false;
     bool note_changed = false;
-    int lowest = -1;
-    for (uint8_t s = 0; s < STEPS_PER_PATTERN; s++) {
+    int lowest_note = -1;
+    for (uint8_t s = 0; s < STEPS_PER_BAR; s++) {
         if (!(mask & (1u << s))) continue;
-        step_t *st = &pat->steps[track][s];
-        if (!(st->flags & STEP_FLAG_ACTIVE)) {
-            toggle_step(pat, track, s);
+        const step_t before = clip_get_step(&g_seq.store, location, track, s);
+        step_t st = before;
+        if (!(st.flags & STEP_FLAG_ACTIVE)) st = toggled_step(location, track, st);
+        const uint8_t note_before = st.note;
+        bool edited = apply_step_edit(&st, e1_amount, e2_amount, e1b, e2b);
+        if (edited || !(before.flags & STEP_FLAG_ACTIVE)) {
+            if (!stored(clip_set_step(&g_seq.store, location, track, s, st))) continue;
             changed = true;
         }
-        uint8_t note_before = st->note;
-        if (apply_step_edit(st, e1_amount, e2_amount, e1b, e2b)) changed = true;
-        if (st->note != note_before) note_changed = true;
-        if (lowest < 0) lowest = s;
+        if (st.note != note_before) note_changed = true;
+        if (lowest_note < 0) lowest_note = st.note;
     }
-    if (note_changed && pat->tracks[track].type == TRACK_TYPE_SYNTH) {
-        ui.last_note[track] = pat->steps[track][lowest].note;
+    if (note_changed && cell_config(location, track)->type == TRACK_TYPE_SYNTH) {
+        ui.last_note[track] = (uint8_t)lowest_note;
     }
     return changed;
 }
@@ -1151,41 +1163,34 @@ static void handle_step_grid(encoder_turn_t e1, encoder_turn_t e2,
     if (turn_edit || e1_edit || e2_edit || late_edit || taps) {
         bool changed = false;
         uint8_t track = ui.selected_track;
-        uint8_t pattern_index;
-        uint32_t lock_state = seq_lock();
-        pattern_index = g_seq.active_pattern[track];
-        pattern_t *pat = &g_seq.patterns[pattern_index];
+        uint8_t location = g_seq.active_pattern[track];
         if (turn_edit &&
-            edit_held_steps(pat, track, turn_targets, e1.amount, e2.amount,
+            edit_held_steps(location, track, turn_targets, e1.amount, e2.amount,
                             BTN_NONE, BTN_NONE)) {
             changed = true;
         }
         if (e1_edit &&
-            edit_held_steps(pat, track, e1_targets, 0, 0, e1b, BTN_NONE)) {
+            edit_held_steps(location, track, e1_targets, 0, 0, e1b, BTN_NONE)) {
             changed = true;
         }
         if (e2_edit &&
-            edit_held_steps(pat, track, e2_targets, 0, 0, BTN_NONE, e2b)) {
+            edit_held_steps(location, track, e2_targets, 0, 0, BTN_NONE, e2b)) {
             changed = true;
         }
         if (long_late[0] &&
-            edit_held_steps(pat, track, long_late[0], 0, 0, BTN_LONG_PRESS, BTN_NONE)) {
+            edit_held_steps(location, track, long_late[0], 0, 0, BTN_LONG_PRESS, BTN_NONE)) {
             changed = true;
         }
         if (long_late[1] &&
-            edit_held_steps(pat, track, long_late[1], 0, 0, BTN_NONE, BTN_LONG_PRESS)) {
+            edit_held_steps(location, track, long_late[1], 0, 0, BTN_NONE, BTN_LONG_PRESS)) {
             changed = true;
         }
-        for (uint8_t s = 0; s < STEPS_PER_PATTERN; s++) {
+        for (uint8_t s = 0; s < STEPS_PER_BAR; s++) {
             if (taps & (1u << s)) {
-                toggle_step(pat, track, s);
-                changed = true;
+                if (toggle_step(location, track, s)) changed = true;
             }
         }
-        seq_unlock(lock_state);
-        if (changed) {
-            sequencer_refresh_track_playback(track, pattern_index);
-        }
+        if (changed) sequencer_refresh_track_playback(track, location);
     }
 
     // 7. Released steps leave the hold.
@@ -1260,19 +1265,16 @@ static void handle_kit_step_edit(encoder_turn_t e1, encoder_turn_t e2,
     // VALUE rotate: one value step per click, clamped (off/note/accent/flam;
     // AC off/on), never accelerated; one kit_edit, with the CH/OH rule.
     if (e2.detents != 0) {
-        bool changed = false;
         uint8_t lane = ui.kit_cursor;
         uint8_t top = lane == KIT_LANE_AC ? 1 : KIT_FLAM;
-        uint32_t lock_state = seq_lock();
-        uint32_t *word = &g_seq.patterns[location].kit_steps[track][ui.edit_step];
-        uint8_t value = kit_get(*word, lane);
+        uint32_t word = clip_get_kit(&g_seq.store, location, track, ui.edit_step);
+        uint8_t value = kit_get(word, lane);
         uint8_t next = (uint8_t)clamp_i8((int16_t)value + e2.detents, KIT_OFF, top);
-        if (next != value) {
-            *word = kit_edit(*word, lane, next);
-            changed = true;
+        if (next != value &&
+            stored(clip_set_kit(&g_seq.store, location, track, ui.edit_step,
+                                kit_edit(word, lane, next)))) {
+            sequencer_refresh_track_playback(track, location);
         }
-        seq_unlock(lock_state);
-        if (changed) sequencer_refresh_track_playback(track, location);
     }
 
     // VALUE press: back to the screen the editor was opened from.
@@ -1282,7 +1284,7 @@ static void handle_kit_step_edit(encoder_turn_t e1, encoder_turn_t e2,
 
     // Step buttons: another step within the length.
     uint16_t selectable = steps->pressed & steps_within_length(track, location);
-    for (uint8_t s = 0; s < STEPS_PER_PATTERN; s++) {
+    for (uint8_t s = 0; s < STEPS_PER_BAR; s++) {
         if (selectable & (1u << s)) {
             ui.edit_step = s;
             break;
@@ -1295,17 +1297,18 @@ static void handle_kit_step_edit(encoder_turn_t e1, encoder_turn_t e2,
 static void handle_step_edit(encoder_turn_t e1, encoder_turn_t e2,
                               button_event_t e1b, button_event_t e2b,
                               step_buttons_t *steps) {
-    uint32_t lock_state = seq_lock();
     uint8_t track = ui.selected_track;
-    uint8_t pattern_index = g_seq.active_pattern[track];
+    uint8_t location = g_seq.active_pattern[track];
     bool changed = false;
-    pattern_t *pat = &g_seq.patterns[pattern_index];
-    step_t *st = &pat->steps[track][ui.edit_step];
+    step_t st = clip_get_step(&g_seq.store, location, track, ui.edit_step);
 
-    uint8_t note_before = st->note;
-    if (apply_step_edit(st, e1.amount, e2.amount, e1b, e2b)) changed = true;
-    if (st->note != note_before && pat->tracks[track].type == TRACK_TYPE_SYNTH) {
-        ui.last_note[track] = st->note;
+    uint8_t note_before = st.note;
+    if (apply_step_edit(&st, e1.amount, e2.amount, e1b, e2b) &&
+        stored(clip_set_step(&g_seq.store, location, track, ui.edit_step, st))) {
+        changed = true;
+        if (st.note != note_before && cell_config(location, track)->type == TRACK_TYPE_SYNTH) {
+            ui.last_note[track] = st.note;
+        }
     }
 
     // Enc2 press: back to the screen the editor was opened from
@@ -1315,7 +1318,7 @@ static void handle_step_edit(encoder_turn_t e1, encoder_turn_t e2,
 
     // Step buttons: select which step to edit
     if (steps->pressed) {
-        for (int s = 0; s < STEPS_PER_PATTERN; s++) {
+        for (int s = 0; s < STEPS_PER_BAR; s++) {
             if (steps->pressed & (1u << s)) {
                 ui.edit_step = s;
                 break;
@@ -1325,18 +1328,14 @@ static void handle_step_edit(encoder_turn_t e1, encoder_turn_t e2,
 
     // Step button long press: toggle step active
     if (steps->long_pressed) {
-        for (int s = 0; s < STEPS_PER_PATTERN; s++) {
+        for (int s = 0; s < STEPS_PER_BAR; s++) {
             if (steps->long_pressed & (1u << s)) {
-                toggle_step(pat, track, s);
-                changed = true;
+                if (toggle_step(location, track, s)) changed = true;
             }
         }
     }
 
-    seq_unlock(lock_state);
-    if (changed) {
-        sequencer_refresh_track_playback(track, pattern_index);
-    }
+    if (changed) sequencer_refresh_track_playback(track, location);
 }
 
 // ─── Pattern Select Handler ────────────────────────────────────
@@ -1443,6 +1442,7 @@ static void handle_pattern_select(encoder_turn_t e1, encoder_turn_t e2,
                 [FLASH_LOAD_FAILED] = "LOAD FAILED",
                 [FLASH_LOAD_OK] = "LOADED OK",
                 [FLASH_LOAD_OLD_SAVE] = "OLD SAVE LOADED",
+                [FLASH_LOAD_POOL_FULL] = "POOL FULL",
             };
             show_notify(loaded[flash_storage_load()]);
             midi_in_gap();
@@ -1454,32 +1454,18 @@ static void handle_pattern_select(encoder_turn_t e1, encoder_turn_t e2,
 
     // Step button 11 (index 10): shorten pattern length
     if (steps->pressed & (1u << 10)) {
-        bool changed = false;
-        uint32_t lock_state = seq_lock();
-        pattern_t *selected = &g_seq.patterns[ui.select_pattern];
-        uint8_t len = pattern_get_track_length(selected, ui.selected_track);
+        uint16_t len = pattern_get_track_length(ui.select_pattern, ui.selected_track);
         if (len > 1) {
-            pattern_set_track_length(selected, ui.selected_track, len - 1);
-            changed = true;
-        }
-        seq_unlock(lock_state);
-        if (changed) {
+            pattern_set_track_length(ui.select_pattern, ui.selected_track, len - 1);
             sequencer_refresh_track_playback(ui.selected_track, ui.select_pattern);
         }
     }
 
     // Step button 12 (index 11): lengthen pattern length
     if (steps->pressed & (1u << 11)) {
-        bool changed = false;
-        uint32_t lock_state = seq_lock();
-        pattern_t *selected = &g_seq.patterns[ui.select_pattern];
-        uint8_t len = pattern_get_track_length(selected, ui.selected_track);
-        if (len < STEPS_PER_PATTERN) {
-            pattern_set_track_length(selected, ui.selected_track, len + 1);
-            changed = true;
-        }
-        seq_unlock(lock_state);
-        if (changed) {
+        uint16_t len = pattern_get_track_length(ui.select_pattern, ui.selected_track);
+        if (len < STEPS_PER_BAR) {
+            pattern_set_track_length(ui.select_pattern, ui.selected_track, len + 1);
             sequencer_refresh_track_playback(ui.selected_track, ui.select_pattern);
         }
     }
@@ -1506,12 +1492,13 @@ static void handle_pattern_select(encoder_turn_t e1, encoder_turn_t e2,
     }
 }
 
-static uint16_t build_step_activity_mask(const pattern_t *pat, uint8_t track) {
+static uint16_t build_step_activity_mask(uint8_t location, uint8_t track) {
     uint16_t mask = 0;
-    uint8_t len = clamp_pattern_length(pattern_get_track_length(pat, track));
+    uint8_t len = clamp_pattern_length(pattern_get_track_length(location, track));
+    const step_t *steps = clip_bar_steps(&g_seq.store, location, track, 0);
 
     for (uint8_t s = 0; s < len; s++) {
-        if (pat->steps[track][s].flags & STEP_FLAG_ACTIVE) {
+        if (steps[s].flags & STEP_FLAG_ACTIVE) {
             mask |= (uint16_t)(1u << s);
         }
     }
@@ -1520,12 +1507,15 @@ static uint16_t build_step_activity_mask(const pattern_t *pat, uint8_t track) {
 
 // Session, Pattern view and kit editor: on a kit cell the steps of `lane` that
 // are not off, else the active steps; within the length either way.
-static uint16_t build_cell_mask(const pattern_t *pat, uint8_t track, uint8_t lane) {
-    if (!kit_is_cell(pat, track)) return build_step_activity_mask(pat, track);
+static uint16_t build_cell_mask(uint8_t location, uint8_t track, uint8_t lane) {
+    if (!kit_is_cell(&g_seq.store.locations[location], track)) {
+        return build_step_activity_mask(location, track);
+    }
     uint16_t mask = 0;
-    uint8_t len = clamp_pattern_length(pattern_get_track_length(pat, track));
+    uint8_t len = clamp_pattern_length(pattern_get_track_length(location, track));
+    const uint32_t *words = clip_bar_kit(&g_seq.store, location, track, 0);
     for (uint8_t s = 0; s < len; s++) {
-        if (kit_get(pat->kit_steps[track][s], lane) != KIT_OFF) mask |= (uint16_t)(1u << s);
+        if (kit_get(words[s], lane) != KIT_OFF) mask |= (uint16_t)(1u << s);
     }
     return mask;
 }
@@ -1536,13 +1526,13 @@ static bool eighth_blink_on(uint32_t pulse) {
 }
 
 // A cell's playhead: its step while the transport plays it (the playing
-// location of its track) within `length`, else STEPS_PER_PATTERN (none). Uses
+// location of its track) within `length`, else STEP_NONE. Uses
 // the frame's snapshot; takes no lock.
-static uint8_t cell_playhead(const transport_snapshot_t *snap, uint8_t track,
-                             uint8_t location, uint8_t length) {
-    uint8_t step = snap->track_step[track];
+static uint16_t cell_playhead(const transport_snapshot_t *snap, uint8_t track,
+                              uint8_t location, uint16_t length) {
+    uint16_t step = snap->track_step[track];
     bool playing = snap->state == TRANSPORT_PLAYING && snap->current[track] == location;
-    return playing && step < length ? step : STEPS_PER_PATTERN;
+    return playing && step < length ? step : STEP_NONE;
 }
 
 // Session step LEDs: the focused cell's active steps (on a kit, the focused
@@ -1551,13 +1541,12 @@ static uint8_t cell_playhead(const transport_snapshot_t *snap, uint8_t track,
 // frame's snapshot; takes no lock.
 static uint16_t build_session_mask(const transport_snapshot_t *snap) {
     session_focus_t focus = session_get_focus();
-    const pattern_t *pat = &g_seq.patterns[focus.location];
-    uint16_t mask = build_cell_mask(pat, focus.track, focus.lane);
+    uint16_t mask = build_cell_mask(focus.location, focus.track, focus.lane);
 
-    uint8_t playhead = cell_playhead(
+    uint16_t playhead = cell_playhead(
         snap, focus.track, focus.location,
-        clamp_pattern_length(pattern_get_track_length(pat, focus.track)));
-    if (playhead < STEPS_PER_PATTERN && eighth_blink_on(snap->pulse_count)) {
+        clamp_pattern_length(pattern_get_track_length(focus.location, focus.track)));
+    if (playhead < STEPS_PER_BAR && eighth_blink_on(snap->pulse_count)) {
         mask ^= (uint16_t)(1u << playhead);
     }
     return mask;
@@ -1603,7 +1592,7 @@ static void update_step_leds(void) {
             return;     // written once per frame by ui_render
 
         case UI_PATTERN_VIEW: {
-            pattern_t *p = seq_active_pattern(ui.selected_track);
+            uint8_t p = seq_active_pattern(ui.selected_track);
             mask = build_cell_mask(p, ui.selected_track, session_kit_lane(ui.selected_track));
             if (g_seq.transport.state == TRANSPORT_PLAYING &&
                 g_seq.active_pattern[ui.selected_track] == g_seq.transport.current_pattern[ui.selected_track] &&
@@ -1619,13 +1608,13 @@ static void update_step_leds(void) {
         case UI_KIT_STEP_EDIT: {
             // The note editor shows the active steps, the kit editor the
             // cursor lane's steps.
-            pattern_t *p = seq_active_pattern(ui.selected_track);
+            uint8_t p = seq_active_pattern(ui.selected_track);
             mask = ui.mode == UI_KIT_STEP_EDIT
                 ? build_cell_mask(p, ui.selected_track, ui.kit_cursor)
                 : build_step_activity_mask(p, ui.selected_track);
 
             // Keep selected step obvious while editing.
-            if (ui.edit_step < STEPS_PER_PATTERN) {
+            if (ui.edit_step < STEPS_PER_BAR) {
                 if (ui.led_anim_phase) {
                     mask |= (uint16_t)(1u << ui.edit_step);
                 } else {
@@ -1775,11 +1764,9 @@ static void handle_track_config(encoder_turn_t e1, encoder_turn_t e2,
                                  step_buttons_t *steps) {
     (void)steps;
     uint8_t edited_track = ui.config_track;
-    uint32_t lock_state = seq_lock();
-    const pattern_t *cell = &g_seq.patterns[g_seq.active_pattern[edited_track]];
+    const location_t *cell = &g_seq.store.locations[g_seq.active_pattern[edited_track]];
     track_config_t config = cell->tracks[edited_track];
     bool kit = kit_is_cell(cell, edited_track);
-    seq_unlock(lock_state);
 
     // A kit lists TYPE, CHANNEL, GATE, FLAM, the velocities and the notes;
     // the others TYPE, CHANNEL, OUTPUT, GATE, (drum) NOTE, and CV/Gate.
@@ -2004,10 +1991,10 @@ static void update_panel_lights(const transport_snapshot_t *snap) {
     state.keys_track = ui.pad_keys_track;
     state.keys_note = 0xFF;
     if (state.keys) {
-        const step_t *st = &g_seq.patterns[ui.pad_keys_location]
-                                .steps[ui.pad_keys_track][ui.pad_keys_step];
-        bool marked = (st->flags & STEP_FLAG_ACTIVE) || (ui.pad_keys_edit && st->note != 0);
-        if (marked) state.keys_note = st->note;
+        const step_t st = clip_get_step(&g_seq.store, ui.pad_keys_location, ui.pad_keys_track,
+                                        ui.pad_keys_step);
+        bool marked = (st.flags & STEP_FLAG_ACTIVE) || (ui.pad_keys_edit && st.note != 0);
+        if (marked) state.keys_note = st.note;
     }
 
     rgb_t frame[LED_COUNT];
@@ -2020,17 +2007,16 @@ static void update_panel_lights(const transport_snapshot_t *snap) {
 // and the cell's playhead.
 static void render_session_view(const transport_snapshot_t *snap) {
     session_focus_t focus = session_get_focus();
-    const pattern_t *pat = &g_seq.patterns[focus.location];
-    uint8_t length = clamp_pattern_length(pattern_get_track_length(pat, focus.track));
+    uint8_t length = clamp_pattern_length(pattern_get_track_length(focus.location, focus.track));
     uint8_t bar_step = snap->state == TRANSPORT_PLAYING
-        ? (uint8_t)((snap->pulse_count / PULSES_PER_STEP) % STEPS_PER_PATTERN)
-        : STEPS_PER_PATTERN;    // none
+        ? (uint8_t)((snap->pulse_count / PULSES_PER_STEP) % STEPS_PER_BAR)
+        : STEPS_PER_BAR;    // none
     const char *lane = NULL;
-    char strip[STEPS_PER_PATTERN + 1];
-    uint8_t playhead = STEPS_PER_PATTERN;
-    if (kit_is_cell(pat, focus.track)) {
+    char strip[STEPS_PER_BAR + 1];
+    uint16_t playhead = STEP_NONE;
+    if (is_kit(focus)) {
         lane = kit_lane_name(focus.lane);
-        kit_lane_glyphs(pat->kit_steps[focus.track], focus.lane, length, strip);
+        kit_lane_glyphs(clip_bar_kit(&g_seq.store, focus.location, focus.track, 0), focus.lane, length, strip);
         playhead = cell_playhead(snap, focus.track, focus.location, length);
     }
     display_draw_session_view(session_bank(), session_common_row(snap), snap->mode,
@@ -2044,23 +2030,22 @@ static void render_session_view(const transport_snapshot_t *snap) {
 static void render_pattern_view(const transport_snapshot_t *snap) {
     uint8_t track = ui.selected_track;
     uint8_t location = g_seq.active_pattern[track];
-    const pattern_t *pat = &g_seq.patterns[location];
-    if (kit_is_cell(pat, track)) {
+    if (kit_is_cell(&g_seq.store.locations[location], track)) {
         uint8_t lane = session_kit_lane(track);
-        uint8_t length = clamp_pattern_length(pattern_get_track_length(pat, track));
-        char strip[STEPS_PER_PATTERN + 1];
-        kit_lane_glyphs(pat->kit_steps[track], lane, length, strip);
+        uint8_t length = clamp_pattern_length(pattern_get_track_length(location, track));
+        char strip[STEPS_PER_BAR + 1];
+        kit_lane_glyphs(clip_bar_kit(&g_seq.store, location, track, 0), lane, length, strip);
         display_draw_kit_lane_view(track, location, kit_lane_name(lane), strip,
                                    cell_playhead(snap, track, location, length));
     } else {
-        int8_t held_step = -1;              // lowest held step, -1 = none
-        for (int8_t s = 0; s < STEPS_PER_PATTERN; s++) {
+        uint16_t held_step = STEP_NONE;     // lowest held step
+        for (uint8_t s = 0; s < STEPS_PER_BAR; s++) {
             if (ui.grid_hold & (1u << s)) { held_step = s; break; }
         }
-        display_draw_pattern_view(pat, track, g_seq.transport.current_track_step[track],
+        display_draw_pattern_view(location, track, g_seq.transport.current_track_step[track],
                                   held_step);
         // A SYNTH roll prints the tempo in its own info column.
-        if (pat->tracks[track].type == TRACK_TYPE_SYNTH) return;
+        if (cell_config(location, track)->type == TRACK_TYPE_SYNTH) return;
     }
     display_draw_bpm(ui.tempo_prefix, ui.tempo_bpm);
 }
@@ -2068,7 +2053,7 @@ static void render_pattern_view(const transport_snapshot_t *snap) {
 // A kit track's config lists its kit settings; the others keep their list.
 static void render_track_config(void) {
     uint8_t track = ui.config_track;
-    const pattern_t *cell = seq_active_pattern(track);
+    const location_t *cell = &g_seq.store.locations[seq_active_pattern(track)];
     if (kit_is_cell(cell, track)) {
         display_draw_kit_config(&cell->tracks[track], &g_seq.kit_config[track], track,
                                 ui.config_param);
@@ -2195,8 +2180,7 @@ void ui_render(void) {
         case UI_PATTERN_SELECT:
             display_draw_pattern_select(
                 ui.select_pattern,
-                pattern_get_track_length(&g_seq.patterns[ui.select_pattern],
-                                         ui.selected_track),
+                pattern_get_track_length(ui.select_pattern, ui.selected_track),
                 g_seq.transport.queued_pattern[ui.selected_track],
                 (uint8_t)(seq_get_track_mutes() >> panel_first_track()));
             break;
@@ -2213,7 +2197,8 @@ void ui_render(void) {
             display_draw_kit_step_edit(
                 ui.selected_track,
                 ui.edit_step,
-                seq_active_pattern(ui.selected_track)->kit_steps[ui.selected_track][ui.edit_step],
+                clip_get_kit(&g_seq.store, seq_active_pattern(ui.selected_track), ui.selected_track,
+                             ui.edit_step),
                 ui.kit_cursor);
             break;
         case UI_MIDI_SONG:

@@ -31,6 +31,7 @@ add_executable(density_probe
     fakes/fake_hardware.c
     ${REBIRTH_SRC}/song.c
     ${REBIRTH_SRC}/pattern.c
+    ${REBIRTH_SRC}/clip.c
     ${REBIRTH_SRC}/kit.c
     ${REBIRTH_SRC}/shared_state.c
     ${REBIRTH_SRC}/midi_out.c

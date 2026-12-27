@@ -38,21 +38,46 @@ polling, the LED frame build, display SPI, pattern conversion and flash
 writes do not run under the playback lock. A dual-core split alone does not
 establish physical jitter.
 
-## Prepared Patterns
+## Clip Store
 
-All 32 locations have a prepared row for each of T1–T8. Core 0 builds
-these at initialization and after edits. A revision and row are published
-together under the shared lock. T9–T64 store editable steps for all 32
-locations and one decoded playback row per track. At a change of location or
-revision, playback snapshots that track under the shared lock and decodes the
-snapshot after releasing it. Song mode uses the same rows.
+The steps of a clip (one track at one location) are kept a bar of 16 at a time in
+one pool of 2,048 blocks of 64 bytes (`clip.h`, `clip.c`; `g_seq.store`). A bar
+with nothing in it takes no block, so an empty clip costs its 8-byte record and a
+bar is allocated by its first step and freed by its last. A clip has a layer of
+notes (`step_t`, 4 bytes) and, on tracks 1-8, one of kit words; both stay when the
+track's type changes. A layer's root is nothing, the block of bar 0, or a table
+block with the block of each of its up to 32 bars, so a layer with any bar past
+the first costs one block more. The length (1 to 512) hides the steps past it
+without freeing them. The panel sets lengths up to 16 so far.
 
-A row is tagged with its kind: the 16 events of a SYNTH or DRUM cell, or a
-kit row (below), in one union. The event cache occupies 29,696 bytes (256 rows
-of 116 bytes), plus revision counters and active rows.
-Pattern and song data remain the editable source of truth. Code editing a
-pattern must call `sequencer_refresh_track_playback()` after releasing the shared
-lock, including for locations not currently playing.
+Core 0 alone changes the store. It fills new blocks before linking them in, and
+frees old ones after taking them out; only the change of links, or of one word,
+is under the shared lock, so Core 0's interrupts are off for at most a clip's 64 links.
+The timer finds a step by at most two loads. Every change says whether the pool
+had room, and one that had not changes nothing; the panel shows `POOL FULL`.
+
+What a location holds besides (`location_t`: its tracks' settings, swing, name) is
+a plain array beside the pool.
+
+## Reading Steps
+
+The timer reads the steps where they are stored; nothing is prepared ahead. At a
+step boundary, for each track, one short shared-lock section copies the playing
+location's track settings, the clip's length and the one step due, or on a kit
+cell the step word and the track's kit settings (`read_track_step()`). The timer
+decides from the copy after the section and keeps nothing for the next step, so
+an edit is heard the next time its step comes up. A track with a pad queued takes
+one more section first, for the length that decides the launch, and a third for
+the new clip's length. The launch, a waiting MUTE change and the end of the loop
+go by that one length; a clip shortened after it was read leaves that step silent.
+All of this runs from RAM, copies field by field and divides nothing:
+`tools/isr_callees.sh` lists the flash functions the timer reaches, to compare
+with `test/isr_callees.baseline`.
+
+Code that changes a cell's steps, length or type must call
+`sequencer_refresh_track_playback()` after releasing the shared lock: it updates
+the cell's bit in the mask of locations that hold a clip, which the panel shows.
+Playback does not depend on it.
 
 ## Kit Tracks
 
@@ -60,21 +85,16 @@ A kit track plays 12 lanes per step (AC, BD, SD, LT, MT, HT, RS, CP, CH, OH,
 CC, RC) over MIDI only. Voice `v` is lane `v + 1`; every per-voice array is in
 lane order.
 
-- **Data.** `pattern_t.kit_steps[track][step]` is one `uint32_t` per step, lane
+- **Data.** A kit step is one `uint32_t` in the clip's kit layer (Clip Store), lane
   `i` in bits `2i..2i+1` (0 off, 1 note, 2 accent, 3 flam; AC is 0 or 1; bits
   24-31 zero). It is used only where that location's `tracks[c].type` is
   `TRACK_TYPE_KIT`; the cell's `step_t` data is untouched, so a type change
   erases nothing. Kit settings (`kit_config_t`: 11 notes, `vel_normal`,
   `vel_accent`, `vel_max`, `flam_pulses`) belong to the track, not the location,
   in `g_seq.kit_config[]`; channel, gate length and stored mute come from
-  `track_config_t`. `seq_set_kit_config()` stores the settings (clamped) and
-  refreshes that track's 32 prepared rows, like `seq_set_track_config()`.
-- **Prepared kit row.** `lanes[16]` (the cell's step words, zeroed at and beyond
-  the length and when the stored mute is set), the 11 notes, the three
-  velocities, channel, gate pulses and flam pulses. It is self-contained, so the
-  revision and refresh path is the one the event rows use. A kit cell has a clip
-  when any voice lane (not AC) is non-zero within the length; a stored mute does
-  not hide it.
+  `track_config_t`. `seq_set_kit_config()` stores the settings (clamped).
+- **A cell with a clip.** Any voice lane (not AC) is non-zero within the length; a
+  stored mute does not hide it.
 - **Two-kit limit.** A track counts as a kit when its type is KIT in any
   location; at most two tracks may be (`MAX_KIT_TRACKS`), so at most two kits
   play at once, also in Song mode and with mixed launches. `seq_set_track_config()`
@@ -146,12 +166,14 @@ lane order.
   panel layer reports it down now (`panel_input_pad_down()`), the panel
   layer's `panel_input_generation()` is what it was at that press, and 500 ms
   have passed since the UI handled it. The source is the location its pad
-  stood for at the press. The copy is one `pattern_copy_track()` under the
-  shared lock followed by a playback refresh of the target, and it leaves the
+  stood for at the press. The copy is one `clip_copy()`, whose blocks are filled
+  before one shared-lock section links them in, followed by a refresh of the
+  target's clip mask bit; without room in the pool it shows `POOL FULL` and
+  changes nothing. It leaves the
   transport's current and queued locations alone.
 - Routing (`track_config_t`: type, channel, drum note, output mode, CV channel,
   gate length) belongs to the track: `seq_set_track_config()` writes it to all
-  32 locations and refreshes that track's prepared rows. Older saves whose
+  32 locations and refreshes that track's clip mask bits. Older saves whose
   locations differ play as before until that track's config is edited.
 - `muted` in `track_config_t` is a stored mute per location (from older saves);
   routing edits leave it as it is in each location. A track is audible when
@@ -185,10 +207,10 @@ lane order.
 - Stored mutes: a change to audible of a track muted by a stored mute sets its
   live bit in that section (the track is silent already), and the change clears
   that bit, at once or when it lands. After the section the stored mute of every
-  location is cleared and the track's rows are refreshed
+  location is cleared
   (`seq_clear_stored_mutes()`), so from then on the live bit alone mutes it and a
   cancelled change leaves it live-muted. A launch point that falls inside the
-  refresh can play one step of that track silent.
+  clearing can play one step of that track silent.
 - Stop, Start while playing, a play-mode change, Panic (also the timer's on a
   MIDI overflow) and the end of a song that stops cancel waiting changes, as does
   a Start that finds an empty song; a change due on the song's last boundary
@@ -430,32 +452,53 @@ lock at a step boundary where a change waits (Playback Rules).
 
 ## Storage
 
-The 2 MiB Pico flash reserves 192 KiB at offset `0xB0000` for project format
-8, 1 MiB at `0xE0000` for the timed MIDI Song and 128 KiB at `0x1E0000` for
-legacy eight-track projects. The linker keeps the firmware below these slots.
-Saving requires stopped transport. After MIDI drains and the other core parks,
-flash is programmed directly from SRAM. The three payloads (patterns, song,
-kit settings) are page-aligned. CRC32 covers their unpadded bytes, and the
-validity header is programmed last.
+The 2 MiB Pico flash reserves 192 KiB at offset `0xB0000` for the project, 1 MiB
+at `0xE0000` for the timed MIDI Song and 128 KiB at `0x1E0000` for legacy
+eight-track projects. The linker keeps the firmware below these slots. Saving
+requires stopped transport. After MIDI drains and the other core parks, flash is
+erased and then programmed directly from SRAM through one page buffer. The CRC32
+is computed on the way and the header page is programmed last.
 
-Format 8 holds a song of 384 rows of 68 bytes (64 locations, repeats, three
-bytes of padding: whole words, so a list edit shifts them by words). Format 7,
-in the same slot, held 256 rows of 65 bytes, its kits 9,472 bytes earlier (on
-the device). When the slot holds no valid format 8 project, the loader checks
-it for format 7, with that record's own size, offsets and CRC span, and copies
-the song row by row into the larger one (`LOADED OK`). The records of formats
-4-7 keep their own types (`old_song_t`, `song_v7_t`), sized for each enum width.
+Format 9 is defined byte by byte, little-endian, so the board, the host tests and
+the simulator write the same file:
 
-When the slot holds no valid project of either format, the loader checks the
-old slot for formats 4, 5 and 6. It restores the original eight tracks, initializes the
-other 56 and expands each song entry. Version 6 also restores kit steps and
-settings. Loading validates the whole project before changing RAM.
+| At | Bytes | What |
+|---|---|---|
+| 0 | 256 | Header: magic `RBTH` (u32), version 9 (u8), 3 zeros, CRC32 (u32) of the rest, its length (u32), note bars (u16), kit bars (u16), zeros |
+| 256 | 32 × 458 | Locations: 64 tracks of 7 bytes (type, channel, drum note, output, CV channel, gate %, muted), swing, name (9) |
+| 14,912 | 2,048 × 13 | Clips, all tracks of a location together: length (u16), end, plays, target, mask of the note bars that follow (u32), zero (u32) |
+| 41,536 | 256 × 4 | Masks of the kit bars that follow, tracks 1-8 of each location |
+| 42,560 | 384 × 41 | Song rows: 64 locations of 5 bits, low bits first, then the repeats; zeros past the song |
+| 58,304 | 12 | Song length (u16), end mode, name (9) |
+| 58,316 | 64 × 15 | Kit settings |
+| 59,276 | 64 each | The note bars in clip order (note, velocity, flags, condition per step), then the kit bars (u32 per step) |
+
+Only bars in use are saved. With the pool full of them a save is 190,348 bytes,
+within the slot's 196,608 (a static assertion). `end`, `plays`, `target` and the
+condition are saved and checked but have no effect yet.
+
+A load checks everything before changing RAM: the header, the CRC, every value's
+range, that the masks agree with the counts and that the pool has room. The same
+rules guard a save, which a project that would not load does not start.
+
+When the slot holds no valid format 9 project, the loader checks it for format 8
+and then 7, arrays of 32 whole locations with a song of 384 rows of 68 bytes or 256
+of 65. Without one it checks the old slot for formats 4, 5 and 6, which hold eight
+tracks: the other 56 start as at power-up. Version 6 also has kit steps and
+settings. In all of them a clip's 16 steps become its first bar, those past its
+length included, and the clip loops. Their records keep their own types
+(`pattern_v5_t` to `pattern_v7_t`, `old_song_t`, `song_v7_t`, `song_v8_t`), sized
+for each enum width. `test/fixtures` holds one save of each.
+
+A version 7 or 8 project could fill more bars than the pool has (up to 2,304). Such
+a save is refused as `POOL FULL`, with RAM untouched, and stays in flash until the
+next SAVE.
 
 A slot whose save was cut short looks exactly like one that was never
-written, so the loader does not tell the two apart: with no valid format-8 or
-format-7 project it always falls back on the old slot, and the load reports
-which project it gave (`LOADED OK` or `OLD SAVE LOADED`). A save verifies the
-format-8 slot alone; it erased any format-7 project there first.
+written, so the loader does not tell the two apart: with no valid format 9, 8
+or 7 project it always falls back on the old slot, and the load reports
+which project it gave (`LOADED OK` or `OLD SAVE LOADED`). A save verifies
+what it wrote alone; it erased any format 8 or 7 project there first.
 
 This is one save region. Power loss during erase/program may lose the previous
 save; an incomplete new save is rejected. Preserving the old save across power

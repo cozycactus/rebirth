@@ -33,6 +33,7 @@ add_executable(rp2040_sequencer
     src/main.c
     src/sequencer.c
     src/pattern.c
+    src/clip.c
     src/kit.c
     src/midi_out.c
     src/midi_in.c

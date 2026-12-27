@@ -84,7 +84,7 @@ static void reset(void) {
     g_seq.spinlock_ready = true;
     fake_hardware_reset();
     midi_init();
-    for (uint8_t p = 0; p < MAX_PATTERNS; p++) pattern_init(&g_seq.patterns[p], p);
+    patterns_init();
     for (uint8_t track = 0; track < NUM_TRACKS; track++) {
         g_seq.transport.queued_pattern[track] = NO_QUEUED_PATTERN;
     }
@@ -95,19 +95,19 @@ static void reset(void) {
 }
 
 static void set_note(uint8_t pattern, uint8_t track, uint8_t step, uint8_t note, uint8_t flags) {
-    pattern_set_step(&g_seq.patterns[pattern], track, step, note, 100, STEP_FLAG_ACTIVE | flags);
+    pattern_set_step(pattern, track, step, note, 100, STEP_FLAG_ACTIVE | flags);
     sequencer_refresh_track_playback(track, pattern);
 }
 
 static void set_length(uint8_t pattern, uint8_t track, uint8_t length) {
-    pattern_set_track_length(&g_seq.patterns[pattern], track, length);
+    pattern_set_track_length(pattern, track, length);
     sequencer_refresh_track_playback(track, pattern);
 }
 
 static void test_all_64_native_tracks(void) {
     for (uint8_t t = 0; t < NUM_TRACKS; t++) {
-        g_seq.patterns[0].tracks[t].type = TRACK_TYPE_SYNTH;
-        g_seq.patterns[0].tracks[t].output_mode = OUTPUT_MIDI_ONLY;
+        g_seq.store.locations[0].tracks[t].type = TRACK_TYPE_SYNTH;
+        g_seq.store.locations[0].tracks[t].output_mode = OUTPUT_MIDI_ONLY;
         set_note(0, t, 0, 32 + t, 0);
     }
     transport_start();
@@ -178,6 +178,21 @@ static void test_shorten_wraps_without_skipping_start(void) {
     CHECK(g_seq.transport.current_track_step[0] == 0);
 }
 
+// The snapshot's playhead is a 16-bit step; a track that does not play has none.
+static void test_playhead_none_is_ffff(void) {
+    transport_snapshot_t snap;
+    sequencer_snapshot(&snap);
+    CHECK(STEP_NONE == 0xFFFF && sizeof(snap.track_step[0]) == 2);
+    CHECK(snap.track_step[0] == 0xFFFF && snap.track_step[63] == 0xFFFF);
+    transport_start();
+    tick();
+    sequencer_snapshot(&snap);
+    CHECK(snap.track_step[0] == 0 && snap.track_step[63] == 0);
+    transport_stop();
+    sequencer_snapshot(&snap);
+    CHECK(snap.track_step[0] == 0xFFFF);
+}
+
 static void test_lengthen_keeps_playhead(void) {
     set_length(0, 0, 3);
     transport_start();
@@ -246,7 +261,7 @@ static void test_song_skips_initial_and_trailing_zero_repeats(void) {
 }
 
 static void sound_note(void) {
-    g_seq.patterns[0].tracks[0].output_mode = OUTPUT_BOTH;
+    g_seq.store.locations[0].tracks[0].output_mode = OUTPUT_BOTH;
     set_note(0, 0, 0, 60, 0);
     transport_start();
     tick();
@@ -299,7 +314,7 @@ static void test_slide_route_change_releases_old_destination(void) {
     set_note(0, 0, 0, 60, STEP_FLAG_SLIDE);
     transport_start();
     tick();
-    g_seq.patterns[0].tracks[0].output_mode = OUTPUT_CV_GATE;
+    g_seq.store.locations[0].tracks[0].output_mode = OUTPUT_CV_GATE;
     set_note(0, 0, 1, 65, 0);
     next_step();
     CHECK(fake_midi_count(MIDI_NOTE_OFF) == 1);
@@ -321,7 +336,7 @@ static void test_tie_does_not_keep_old_midi_channel(void) {
     set_note(0, 0, 0, 60, STEP_FLAG_TIE);
     transport_start();
     tick();
-    g_seq.patterns[0].tracks[0].midi_channel = 3;
+    g_seq.store.locations[0].tracks[0].midi_channel = 3;
     set_note(0, 0, 1, 60, 0);
     next_step();
     CHECK(fake_midi_count(MIDI_NOTE_OFF) == 1);
@@ -329,13 +344,13 @@ static void test_tie_does_not_keep_old_midi_channel(void) {
 }
 
 static void test_midi_only_tie_ignores_unused_cv_channel(void) {
-    g_seq.patterns[0].tracks[0].output_mode = OUTPUT_MIDI_ONLY;
+    g_seq.store.locations[0].tracks[0].output_mode = OUTPUT_MIDI_ONLY;
     set_note(0, 0, 0, 60, STEP_FLAG_TIE);
     set_note(0, 0, 1, 60, 0);
     transport_start();
     tick();
 
-    g_seq.patterns[0].tracks[0].cv_channel = 2;
+    g_seq.store.locations[0].tracks[0].cv_channel = 2;
     sequencer_refresh_track_playback(0, 0);
     next_step();
 
@@ -348,7 +363,7 @@ static void test_midi_only_tie_ignores_unused_cv_channel(void) {
 }
 
 static void test_cv_only_tie_ignores_unused_midi_channel(void) {
-    g_seq.patterns[0].tracks[0].output_mode = OUTPUT_CV_GATE;
+    g_seq.store.locations[0].tracks[0].output_mode = OUTPUT_CV_GATE;
     set_note(0, 0, 0, 60, STEP_FLAG_TIE);
     set_note(0, 0, 1, 60, 0);
     transport_start();
@@ -356,7 +371,7 @@ static void test_cv_only_tie_ignores_unused_midi_channel(void) {
     CHECK(fake_gates == 1);
     unsigned rises = fake_gate_rises;
 
-    g_seq.patterns[0].tracks[0].midi_channel = 3;
+    g_seq.store.locations[0].tracks[0].midi_channel = 3;
     sequencer_refresh_track_playback(0, 0);
     next_step();
 
@@ -370,14 +385,14 @@ static void test_cv_only_tie_ignores_unused_midi_channel(void) {
 }
 
 static void test_tie_does_not_keep_old_cv_channel(void) {
-    g_seq.patterns[0].tracks[0].output_mode = OUTPUT_BOTH;
+    g_seq.store.locations[0].tracks[0].output_mode = OUTPUT_BOTH;
     set_note(0, 0, 0, 60, STEP_FLAG_TIE);
     set_note(0, 0, 1, 60, 0);
     transport_start();
     tick();
     CHECK(fake_gates == 1);
 
-    g_seq.patterns[0].tracks[0].cv_channel = 2;
+    g_seq.store.locations[0].tracks[0].cv_channel = 2;
     sequencer_refresh_track_playback(0, 0);
     next_step();
 
@@ -390,13 +405,13 @@ static void test_tie_does_not_keep_old_cv_channel(void) {
 }
 
 static void test_midi_only_slide_ignores_unused_cv_channel(void) {
-    g_seq.patterns[0].tracks[0].output_mode = OUTPUT_MIDI_ONLY;
+    g_seq.store.locations[0].tracks[0].output_mode = OUTPUT_MIDI_ONLY;
     set_note(0, 0, 0, 60, STEP_FLAG_SLIDE);
     set_note(0, 0, 1, 65, 0);
     transport_start();
     tick();
 
-    g_seq.patterns[0].tracks[0].cv_channel = 2;
+    g_seq.store.locations[0].tracks[0].cv_channel = 2;
     sequencer_refresh_track_playback(0, 0);
     next_step();
 
@@ -409,9 +424,9 @@ static void test_midi_only_slide_ignores_unused_cv_channel(void) {
 }
 
 static void test_queued_pattern_tie_ignores_unused_cv_channel(void) {
-    g_seq.patterns[0].tracks[0].output_mode = OUTPUT_MIDI_ONLY;
-    g_seq.patterns[1].tracks[0].output_mode = OUTPUT_MIDI_ONLY;
-    g_seq.patterns[1].tracks[0].cv_channel = 2;
+    g_seq.store.locations[0].tracks[0].output_mode = OUTPUT_MIDI_ONLY;
+    g_seq.store.locations[1].tracks[0].output_mode = OUTPUT_MIDI_ONLY;
+    g_seq.store.locations[1].tracks[0].cv_channel = 2;
     set_length(0, 0, 1);
     set_note(0, 0, 0, 60, STEP_FLAG_TIE);
     set_note(1, 0, 0, 60, 0);
@@ -439,7 +454,7 @@ static void test_midi_and_gate_share_note_duration(void) {
 }
 
 static void test_outgoing_tie_keeps_gate_and_midi_connected(void) {
-    g_seq.patterns[0].tracks[0].output_mode = OUTPUT_BOTH;
+    g_seq.store.locations[0].tracks[0].output_mode = OUTPUT_BOTH;
     set_note(0, 0, 0, 60, STEP_FLAG_TIE);
     set_note(0, 0, 1, 60, 0);
     transport_start();
@@ -458,7 +473,7 @@ static void test_outgoing_tie_keeps_gate_and_midi_connected(void) {
 }
 
 static void test_outgoing_slide_keeps_gate_and_changes_note(void) {
-    g_seq.patterns[0].tracks[0].output_mode = OUTPUT_BOTH;
+    g_seq.store.locations[0].tracks[0].output_mode = OUTPUT_BOTH;
     set_note(0, 0, 0, 60, STEP_FLAG_SLIDE);
     set_note(0, 0, 1, 65, 0);
     transport_start();
@@ -687,7 +702,7 @@ static void test_midi_in_does_not_change_what_is_transmitted(void) {
 
 static void play_song_entries(unsigned entries) {
     for (unsigned entry = 0; entry < entries; entry++) {
-        for (unsigned step = 0; step < STEPS_PER_PATTERN; step++) next_step();
+        for (unsigned step = 0; step < STEPS_PER_BAR; step++) next_step();
     }
 }
 
@@ -1087,7 +1102,7 @@ static void *stop_from_other_core(void *panic) {
 }
 
 static void concurrent_stop(bool panic) {
-    g_seq.patterns[0].tracks[0].output_mode = OUTPUT_BOTH;
+    g_seq.store.locations[0].tracks[0].output_mode = OUTPUT_BOTH;
     set_note(0, 0, 0, 60, 0);
     transport_start();
     gate_waiting = false;
@@ -1272,7 +1287,7 @@ static void test_queue_right_after_bar_waits_a_whole_bar(void) {
 }
 
 static void test_launch_keeps_track_routing(void) {
-    track_config_t cfg = g_seq.patterns[0].tracks[0];
+    track_config_t cfg = g_seq.store.locations[0].tracks[0];
     cfg.midi_channel = 5;
     cfg.output_mode = OUTPUT_MIDI_ONLY;
     seq_set_track_config(0, &cfg);
@@ -1306,7 +1321,7 @@ static void test_clip_mask_tracks_edits(void) {
 }
 
 static void test_clip_mask_ignores_stored_mute(void) {
-    g_seq.patterns[9].tracks[2].muted = true;
+    g_seq.store.locations[9].tracks[2].muted = true;
     set_note(9, 2, 0, 60, 0);
     CHECK(sequencer_clip_mask(1) == (1ull << (2 * 8 + 1)));
 }
@@ -1356,7 +1371,7 @@ static void test_snapshot_reports_queues_and_mutes(void) {
     transport_start();
     CHECK(transport_queue_track_pattern(2, 7));
     seq_set_track_mute(1, true);
-    g_seq.patterns[0].tracks[3].muted = true;
+    g_seq.store.locations[0].tracks[3].muted = true;
     transport_snapshot_t snap;
     sequencer_snapshot(&snap);
     CHECK(snap.queued[2] == 7);
@@ -1367,21 +1382,21 @@ static void test_snapshot_reports_queues_and_mutes(void) {
 
 static unsigned muted_locations(uint8_t track) {
     unsigned count = 0;
-    for (uint8_t p = 0; p < MAX_PATTERNS; p++) count += g_seq.patterns[p].tracks[track].muted;
+    for (uint8_t p = 0; p < MAX_PATTERNS; p++) count += g_seq.store.locations[p].tracks[track].muted;
     return count;
 }
 
 static void test_track_config_keeps_each_stored_mute(void) {
-    g_seq.patterns[4].tracks[2].muted = true;
-    track_config_t cfg = g_seq.patterns[0].tracks[2];      // edited at an audible location
+    g_seq.store.locations[4].tracks[2].muted = true;
+    track_config_t cfg = g_seq.store.locations[0].tracks[2];      // edited at an audible location
     cfg.midi_channel = 6;
     seq_set_track_config(2, &cfg);
-    CHECK(muted_locations(2) == 1 && g_seq.patterns[4].tracks[2].muted);
-    cfg = g_seq.patterns[4].tracks[2];                      // edited at the muted location
+    CHECK(muted_locations(2) == 1 && g_seq.store.locations[4].tracks[2].muted);
+    cfg = g_seq.store.locations[4].tracks[2];                      // edited at the muted location
     cfg.midi_channel = 7;
     seq_set_track_config(2, &cfg);
-    CHECK(muted_locations(2) == 1 && g_seq.patterns[4].tracks[2].muted);
-    for (uint8_t p = 0; p < MAX_PATTERNS; p++) CHECK(g_seq.patterns[p].tracks[2].midi_channel == 7);
+    CHECK(muted_locations(2) == 1 && g_seq.store.locations[4].tracks[2].muted);
+    for (uint8_t p = 0; p < MAX_PATTERNS; p++) CHECK(g_seq.store.locations[p].tracks[2].midi_channel == 7);
 }
 
 static bool track_note_on(uint8_t channel, uint8_t note) {
@@ -1391,8 +1406,8 @@ static bool track_note_on(uint8_t channel, uint8_t note) {
 static void test_mute_button_undoes_a_stored_mute(void) {
     set_note(0, 2, 0, 61, 0);
     set_note(9, 2, 0, 61, 0);
-    g_seq.patterns[0].tracks[2].muted = true;
-    g_seq.patterns[9].tracks[2].muted = true;
+    g_seq.store.locations[0].tracks[2].muted = true;
+    g_seq.store.locations[9].tracks[2].muted = true;
     sequencer_refresh_track_playback(2, 0);
     sequencer_refresh_track_playback(2, 9);
     transport_start();
@@ -1457,22 +1472,22 @@ static unsigned count_kit_hits(void) {
 // Type KIT and `channel` in all 32 locations; the track stays OUTPUT_BOTH on its CV channel.
 static void make_kit(uint8_t track, uint8_t channel) {
     for (uint8_t p = 0; p < MAX_PATTERNS; p++) {
-        g_seq.patterns[p].tracks[track].type = TRACK_TYPE_KIT;
-        g_seq.patterns[p].tracks[track].midi_channel = channel;
-        g_seq.patterns[p].tracks[track].output_mode = OUTPUT_BOTH;
+        g_seq.store.locations[p].tracks[track].type = TRACK_TYPE_KIT;
+        g_seq.store.locations[p].tracks[track].midi_channel = channel;
+        g_seq.store.locations[p].tracks[track].output_mode = OUTPUT_BOTH;
         sequencer_refresh_track_playback(track, p);
     }
 }
 
 static void set_kit(uint8_t pattern, uint8_t track, uint8_t step, uint8_t lane, uint8_t value) {
-    uint32_t *word = &g_seq.patterns[pattern].kit_steps[track][step];
-    *word = kit_set(*word, lane, value);
+    uint32_t word = clip_get_kit(&g_seq.store, pattern, track, step);
+    CHECK(clip_set_kit(&g_seq.store, pattern, track, step, kit_set(word, lane, value)));
     sequencer_refresh_track_playback(track, pattern);
 }
 
 static void set_gate(uint8_t track, uint8_t pct) {
     for (uint8_t p = 0; p < MAX_PATTERNS; p++) {
-        g_seq.patterns[p].tracks[track].gate_length_pct = pct;
+        g_seq.store.locations[p].tracks[track].gate_length_pct = pct;
         sequencer_refresh_track_playback(track, p);
     }
 }
@@ -1535,11 +1550,11 @@ static void test_kit_note_off_at_gate_is_velocity_zero(void) {
 static void test_kit_gate_100_releases_before_new_hits(void) {
     make_kit(1, KIT_CHANNEL);
     set_gate(1, 100);
-    for (uint8_t step = 0; step < STEPS_PER_PATTERN; step++) set_kit(0, 1, step, KIT_LANE_BD, KIT_NOTE);
+    for (uint8_t step = 0; step < STEPS_PER_BAR; step++) set_kit(0, 1, step, KIT_LANE_BD, KIT_NOTE);
     transport_start();
     tick();
     CHECK(msgs() == 1);
-    for (unsigned step = 1; step < 2 * STEPS_PER_PATTERN; step++) {
+    for (unsigned step = 1; step < 2 * STEPS_PER_BAR; step++) {
         unsigned before = msgs();
         pulses(PULSES_PER_STEP - 1);
         CHECK(msgs() == before);            // nothing within the step
@@ -1569,7 +1584,7 @@ static void test_kit_length_wraps(void) {
     set_kit(0, 1, 7, KIT_LANE_BD, KIT_NOTE);
     transport_start();
     tick();
-    for (unsigned step = 0; step < 2 * STEPS_PER_PATTERN; step++) next_step();
+    for (unsigned step = 0; step < 2 * STEPS_PER_BAR; step++) next_step();
     CHECK(count_kit_hits() == 0);
     CHECK(!(sequencer_clip_mask(0) & (1ull << (1 * 8 + 0))));
 }
@@ -1592,11 +1607,11 @@ static void test_kit_flam_first_hit_at_note_level(void) {
 
 static void test_kit_stored_mute_and_clip_mask(void) {
     make_kit(1, KIT_CHANNEL);
-    for (uint8_t step = 0; step < STEPS_PER_PATTERN; step++) set_kit(0, 1, step, KIT_LANE_BD, KIT_NOTE);
+    for (uint8_t step = 0; step < STEPS_PER_BAR; step++) set_kit(0, 1, step, KIT_LANE_BD, KIT_NOTE);
     transport_start();
     tick();
     CHECK(count_kit(36, 80) == 1);
-    g_seq.patterns[0].tracks[1].muted = true;
+    g_seq.store.locations[0].tracks[1].muted = true;
     sequencer_refresh_track_playback(1, 0);
     next_step();
     next_step();
@@ -1613,7 +1628,7 @@ static void test_kit_stored_mute_and_clip_mask(void) {
 static void test_kit_live_mute_releases_next_pulse(void) {
     make_kit(1, KIT_CHANNEL);
     set_gate(1, 100);
-    for (uint8_t step = 0; step < STEPS_PER_PATTERN; step++) set_kit(0, 1, step, KIT_LANE_BD, KIT_NOTE);
+    for (uint8_t step = 0; step < STEPS_PER_BAR; step++) set_kit(0, 1, step, KIT_LANE_BD, KIT_NOTE);
     transport_start();
     tick();
     seq_toggle_track_mute(1);
@@ -1929,7 +1944,7 @@ static void test_flam_gate_100_every_step(void) {
     make_kit(1, KIT_CHANNEL);
     set_gate(1, 100);
     set_flam(1, 12);
-    for (uint8_t step = 0; step < STEPS_PER_PATTERN; step++) {
+    for (uint8_t step = 0; step < STEPS_PER_BAR; step++) {
         set_kit(0, 1, step, KIT_LANE_BD, KIT_FLAM);
         set_kit(0, 1, step, KIT_LANE_SD, KIT_FLAM);
         set_kit(0, 1, step, KIT_LANE_CH, KIT_FLAM);
@@ -2063,17 +2078,17 @@ static void play_restart(const restart_case_t *c) {
     for (uint8_t t = 0; t < PANEL_TRACKS; t++) {
         bool kit = t == 0 || t == 4;
         if (kit) make_kit(t, t == 0 ? 10 : 9);
-        else g_seq.patterns[0].tracks[t].type = TRACK_TYPE_SYNTH;
-        g_seq.patterns[0].tracks[t].gate_length_pct = c->gates[t];
+        else g_seq.store.locations[0].tracks[t].type = TRACK_TYPE_SYNTH;
+        g_seq.store.locations[0].tracks[t].gate_length_pct = c->gates[t];
         if (kit) g_seq.kit_config[t].flam_pulses = c->flam_pulses[t != 0];
-        for (uint8_t s = 0; s < STEPS_PER_PATTERN; s++) {
+        for (uint8_t s = 0; s < STEPS_PER_BAR; s++) {
             if (kit) {
                 uint32_t word = 0;
                 for (uint8_t l = 1; l < KIT_LANES; l++)
                     if (l != KIT_LANE_OH) word = kit_edit(word, l, KIT_FLAM);
-                g_seq.patterns[0].kit_steps[t][s] = word;
+                clip_set_kit(&g_seq.store, 0, t, s, word);
             } else {
-                pattern_set_step(&g_seq.patterns[0], t, s, 60 + s, 100, STEP_FLAG_ACTIVE);
+                pattern_set_step(0, t, s, 60 + s, 100, STEP_FLAG_ACTIVE);
             }
         }
         sequencer_refresh_track_playback(t, 0);
@@ -2153,14 +2168,14 @@ static uint32_t play_load(const load_case_t *c) {
         uint32_t word = 0;
         uint8_t value = kit < c->flam_kits ? KIT_FLAM : KIT_NOTE;
         for (uint8_t lane = 1; lane < KIT_LANES; lane++) word = kit_set(word, lane, value);
-        for (uint8_t step = 0; step < STEPS_PER_PATTERN; step++) {
-            g_seq.patterns[0].kit_steps[kit][step] = word;
+        for (uint8_t step = 0; step < STEPS_PER_BAR; step++) {
+            clip_set_kit(&g_seq.store, 0, kit, step, word);
         }
     }
     for (uint8_t track = 2; track < PANEL_TRACKS; track++) {
-        g_seq.patterns[0].tracks[track].type = TRACK_TYPE_SYNTH;
-        for (uint8_t step = 0; step < STEPS_PER_PATTERN; step++) {
-            pattern_set_step(&g_seq.patterns[0], track, step, 60, 100, STEP_FLAG_ACTIVE);
+        g_seq.store.locations[0].tracks[track].type = TRACK_TYPE_SYNTH;
+        for (uint8_t step = 0; step < STEPS_PER_BAR; step++) {
+            pattern_set_step(0, track, step, 60, 100, STEP_FLAG_ACTIVE);
         }
     }
     for (uint8_t track = 0; track < PANEL_TRACKS; track++) {
@@ -2269,7 +2284,7 @@ static void test_kit_launch_every_quant(void) {
         reset();
         make_kit(1, KIT_CHANNEL);
         set_gate(1, 100);
-        for (uint8_t step = 0; step < STEPS_PER_PATTERN; step++) {
+        for (uint8_t step = 0; step < STEPS_PER_BAR; step++) {
             set_kit(0, 1, step, KIT_LANE_BD, KIT_NOTE);
             set_kit(1, 1, step, KIT_LANE_SD, KIT_NOTE);
         }
@@ -2297,7 +2312,7 @@ static void test_kit_launch_every_quant(void) {
 static void start_kit_song(void) {
     make_kit(1, KIT_CHANNEL);
     set_gate(1, 100);
-    for (uint8_t step = 0; step < STEPS_PER_PATTERN; step++) {
+    for (uint8_t step = 0; step < STEPS_PER_BAR; step++) {
         set_kit(0, 1, step, KIT_LANE_BD, KIT_NOTE);
         set_kit(1, 1, step, KIT_LANE_SD, KIT_NOTE);
     }
@@ -2383,7 +2398,7 @@ static void test_kit_to_synth_during_flam(void) {
     transport_start();
     tick();                                 // pulse 0: the first hit, the flam armed
     CHECK(kit_runtime[1].flam_countdown == 12);
-    track_config_t synth = g_seq.patterns[0].tracks[1];
+    track_config_t synth = g_seq.store.locations[0].tracks[1];
     synth.type = TRACK_TYPE_SYNTH;
     synth.midi_channel = 2;
     CHECK(seq_set_track_config(1, &synth));
@@ -2400,15 +2415,15 @@ static void test_kit_to_synth_during_flam(void) {
 // the track switched to a kit on channel 9 releases it at the next step boundary on its
 // stored route, before the kit's first hit.
 static void synth_connected_note_to_kit(uint8_t flag) {
-    g_seq.patterns[0].tracks[0].output_mode = OUTPUT_BOTH;
-    g_seq.patterns[0].tracks[0].cv_channel = 0;
+    g_seq.store.locations[0].tracks[0].output_mode = OUTPUT_BOTH;
+    g_seq.store.locations[0].tracks[0].cv_channel = 0;
     set_note(0, 0, 0, 60, flag);
     set_kit(0, 0, 1, KIT_LANE_BD, KIT_NOTE);
     transport_start();
     tick();                                 // pulse 0: the synth note, gate high
     CHECK(note_is_on[0] && note_off_countdown[0] == 0);
     CHECK(fake_gates == 1);
-    track_config_t kit = g_seq.patterns[0].tracks[0];
+    track_config_t kit = g_seq.store.locations[0].tracks[0];
     kit.type = TRACK_TYPE_KIT;
     kit.midi_channel = KIT_CHANNEL;
     CHECK(seq_set_track_config(0, &kit));
@@ -2445,7 +2460,7 @@ static void test_kit_to_drum_releases_voices(void) {
     transport_start();
     tick();
     CHECK(msgs() == 2);
-    track_config_t drum = g_seq.patterns[0].tracks[1];
+    track_config_t drum = g_seq.store.locations[0].tracks[1];
     drum.type = TRACK_TYPE_DRUM;
     drum.drum_note = 40;
     drum.midi_channel = 2;
@@ -2473,7 +2488,7 @@ static void test_kind_change_releases_kit_voices_left_sounding(void) {
     transport_start();
     tick();
     kit_runtime[1].countdown = 0;           // no release due
-    track_config_t synth = g_seq.patterns[0].tracks[1];
+    track_config_t synth = g_seq.store.locations[0].tracks[1];
     synth.type = TRACK_TYPE_SYNTH;
     synth.midi_channel = 2;
     CHECK(seq_set_track_config(1, &synth));
@@ -2489,7 +2504,7 @@ static void test_kind_change_releases_kit_voices_left_sounding(void) {
 
 // Track 1, a DRUM note (40 on channel 1, CV 1) at gate 100, switched to a kit on channel 9.
 static void test_drum_to_kit_releases_note(void) {
-    track_config_t drum = g_seq.patterns[0].tracks[1];
+    track_config_t drum = g_seq.store.locations[0].tracks[1];
     drum.type = TRACK_TYPE_DRUM;
     drum.drum_note = 40;
     drum.midi_channel = 1;
@@ -2522,26 +2537,25 @@ static void test_drum_to_kit_releases_note(void) {
 
 static void test_type_change_keeps_both_step_arrays(void) {
     static const track_type_t types[] = {TRACK_TYPE_KIT, TRACK_TYPE_SYNTH, TRACK_TYPE_KIT};
-    pattern_t *p = &g_seq.patterns[0];
-    pattern_set_step(p, 1, 3, 64, 90, STEP_FLAG_ACTIVE | STEP_FLAG_ACCENT);
-    p->kit_steps[1][5] = kit_set(0, KIT_LANE_SD, KIT_FLAM);
-    step_t steps[STEPS_PER_PATTERN];
-    uint32_t words[STEPS_PER_PATTERN];
-    memcpy(steps, p->steps[1], sizeof(steps));
-    memcpy(words, p->kit_steps[1], sizeof(words));
-    track_config_t cfg = p->tracks[1];
+    pattern_set_step(0, 1, 3, 64, 90, STEP_FLAG_ACTIVE | STEP_FLAG_ACCENT);
+    clip_set_kit(&g_seq.store, 0, 1, 5, kit_set(0, KIT_LANE_SD, KIT_FLAM));
+    step_t steps[STEPS_PER_BAR];
+    uint32_t words[STEPS_PER_BAR];
+    memcpy(steps, clip_bar_steps(&g_seq.store, 0, 1, 0), sizeof(steps));
+    memcpy(words, clip_bar_kit(&g_seq.store, 0, 1, 0), sizeof(words));
+    track_config_t cfg = g_seq.store.locations[0].tracks[1];
     for (unsigned i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
         cfg.type = types[i];
         CHECK(seq_set_track_config(1, &cfg));
-        CHECK(p->tracks[1].type == types[i]);
+        CHECK(g_seq.store.locations[0].tracks[1].type == types[i]);
     }
-    CHECK(memcmp(steps, p->steps[1], sizeof(steps)) == 0);
-    CHECK(memcmp(words, p->kit_steps[1], sizeof(words)) == 0);
+    CHECK(memcmp(steps, clip_bar_steps(&g_seq.store, 0, 1, 0), sizeof(steps)) == 0);
+    CHECK(memcmp(words, clip_bar_kit(&g_seq.store, 0, 1, 0), sizeof(words)) == 0);
 }
 
 static void test_kit_config_clamps_and_refreshes(void) {
     make_kit(1, KIT_CHANNEL);
-    for (uint8_t step = 0; step < STEPS_PER_PATTERN; step++) set_kit(0, 1, step, KIT_LANE_BD, KIT_NOTE);
+    for (uint8_t step = 0; step < STEPS_PER_BAR; step++) set_kit(0, 1, step, KIT_LANE_BD, KIT_NOTE);
     transport_start();
     tick();                                 // pulse 0: BD on note 36
     kit_config_t cfg = g_seq.kit_config[1];
@@ -2556,17 +2570,12 @@ static void test_kit_config_clamps_and_refreshes(void) {
     CHECK(g_seq.kit_config[1].vel_normal == 1);
     CHECK(g_seq.kit_config[1].vel_accent == 1);
     CHECK(g_seq.kit_config[1].vel_max == 1);
-    for (uint8_t p = 0; p < MAX_PATTERNS; p++) {
-        CHECK(prepared_patterns[p][1].kit.note[0] == 127);
-        CHECK(prepared_patterns[p][1].kit.flam_pulses == 1);
-    }
     next_step();                            // pulse 24: the next hit
     CHECK(msg_is(last_msg(0), KIT_STATUS, 127, 1));
     CHECK(count_kit(36, 0) == 1);           // the sounding voice ended on its own note
     cfg.flam_pulses = 13;
     seq_set_kit_config(1, &cfg);
     CHECK(g_seq.kit_config[1].flam_pulses == 12);
-    CHECK(prepared_patterns[5][1].kit.flam_pulses == 12);
 }
 
 // ─── Quantised mutes ────────────────────────────────────────────
@@ -2580,7 +2589,7 @@ static void run_to(uint32_t pulse) {
 
 // `note` on every step of location 0 for `track` (MIDI channel = track).
 static void notes_on_every_step(uint8_t track, uint8_t note, uint8_t flags) {
-    for (uint8_t step = 0; step < STEPS_PER_PATTERN; step++) set_note(0, track, step, note, flags);
+    for (uint8_t step = 0; step < STEPS_PER_BAR; step++) set_note(0, track, step, note, flags);
 }
 
 static void start_under(launch_quant_t q) {
@@ -2847,26 +2856,26 @@ static void test_set_mutes_writes_targets(void) {
 // neither waits nor changes, and the stored mute stays.
 static void test_set_mutes_skips_muted_tracks_set_to_muted(void) {
     seq_set_track_mute(2, true);
-    g_seq.patterns[0].tracks[3].muted = true;
+    g_seq.store.locations[0].tracks[3].muted = true;
     sequencer_refresh_track_playback(3, 0);
     start_under(LAUNCH_QUANT_BAR);
     run_through_step(5);
     transport_set_mutes(0x0C, 0x0C);
     CHECK(g_seq.mute_pending == 0 && g_seq.track_mutes == 0x04);
-    CHECK(muted_locations(3) == 1 && g_seq.patterns[0].tracks[3].muted);
+    CHECK(muted_locations(3) == 1 && g_seq.store.locations[0].tracks[3].muted);
     run_through_step(16);
-    CHECK(g_seq.track_mutes == 0x04 && g_seq.patterns[0].tracks[3].muted);
+    CHECK(g_seq.track_mutes == 0x04 && g_seq.store.locations[0].tracks[3].muted);
 }
 
 // Track 5 audible, with a stored mute at location 7, which it does not play.
 static void test_set_mutes_skips_audible_track_set_to_audible(void) {
-    g_seq.patterns[7].tracks[5].muted = true;
+    g_seq.store.locations[7].tracks[5].muted = true;
     sequencer_refresh_track_playback(5, 7);
     start_under(LAUNCH_QUANT_BAR);
     run_through_step(5);
     transport_set_mutes(1u << 5, 0);
     CHECK(g_seq.mute_pending == 0 && g_seq.track_mutes == 0);
-    CHECK(muted_locations(5) == 1 && g_seq.patterns[7].tracks[5].muted);
+    CHECK(muted_locations(5) == 1 && g_seq.store.locations[7].tracks[5].muted);
 }
 
 static void test_set_mutes_to_state_now_cancels_waiting_change(void) {
@@ -2925,8 +2934,8 @@ static void test_mute_calls_leave_other_tracks(void) {
     for (unsigned call = 0; call < 4; call++) {
         reset();
         for (uint8_t track = 1; track < PANEL_TRACKS; track += 2) seq_set_track_mute(track, true);
-        g_seq.patterns[0].tracks[0].muted = true;
-        g_seq.patterns[3].tracks[2].muted = true;
+        g_seq.store.locations[0].tracks[0].muted = true;
+        g_seq.store.locations[3].tracks[2].muted = true;
         sequencer_refresh_track_playback(0, 0);
         sequencer_refresh_track_playback(2, 3);
         start_under(LAUNCH_QUANT_BAR);
@@ -2943,7 +2952,7 @@ static void test_mute_calls_leave_other_tracks(void) {
         CHECK(((g_seq.track_mutes ^ live) & 0xFE) == 0);
         CHECK(((g_seq.mute_pending ^ pending) & 0xFE) == 0);
         CHECK(((g_seq.mute_target ^ target) & 0xFE) == 0);
-        CHECK(muted_locations(2) == 1 && g_seq.patterns[3].tracks[2].muted);
+        CHECK(muted_locations(2) == 1 && g_seq.store.locations[3].tracks[2].muted);
     }
 }
 
@@ -3096,7 +3105,7 @@ static void test_song_mode_track_loop_uses_bar(void) {
 static void test_queued_mute_releases_kit_voices(void) {
     make_kit(1, KIT_CHANNEL);
     set_gate(1, 100);
-    for (uint8_t step = 0; step < STEPS_PER_PATTERN; step++) set_kit(0, 1, step, KIT_LANE_BD, KIT_NOTE);
+    for (uint8_t step = 0; step < STEPS_PER_BAR; step++) set_kit(0, 1, step, KIT_LANE_BD, KIT_NOTE);
     start_under(LAUNCH_QUANT_BAR);
     run_through_step(5);
     transport_toggle_mutes(1u << 1);
@@ -3115,8 +3124,8 @@ static void test_queued_mute_releases_kit_voices(void) {
 // mute. Under 1 BAR, playing, step 5 played.
 static void start_stored_mute(void) {
     notes_on_every_step(2, 61, 0);
-    g_seq.patterns[0].tracks[2].muted = true;
-    g_seq.patterns[5].tracks[2].muted = true;
+    g_seq.store.locations[0].tracks[2].muted = true;
+    g_seq.store.locations[5].tracks[2].muted = true;
     sequencer_refresh_track_playback(2, 0);
     sequencer_refresh_track_playback(2, 5);
     start_under(LAUNCH_QUANT_BAR);
@@ -3188,6 +3197,63 @@ static void test_init_clears_mute_masks(void) {
     CHECK(g_seq.mute_pending == 0 && g_seq.mute_target == 0);
 }
 
+static void test_gate_formula_matches_division(void) {
+    CHECK(gate_pulses_for(0) == 1);
+    for (unsigned pct = 1; pct <= 255; pct++) {
+        unsigned pulses = pct * PULSES_PER_STEP / 100;
+        CHECK(gate_pulses_for((uint8_t)pct) == (pulses ? pulses : 1));
+    }
+}
+
+// Core 0 shortens track 0's clip inside the boundary pulse, before the shared-lock
+// section number `shorten_in` of the step.
+static unsigned shorten_in, shorten_seen;
+static void shorten_track_0_in_section(spin_lock_t *lock) {
+    if (lock != spin_lock_instance(g_seq.spinlock_num) || !g_seq.transport.step_triggered) return;
+    if (++shorten_seen < shorten_in) return;
+    fake_before_lock = NULL;
+    set_length(0, 0, 4);
+}
+
+// Step 12 is due and the length becomes 4, with a pad waiting or not, in every section
+// of the step: step 12 plays only when it was read whole before the edit.
+static void test_shortened_between_sections_never_plays_hidden_step(void) {
+    for (uint8_t queued = 0; queued < 2; queued++) {
+        for (shorten_in = 1; shorten_in <= 2u + queued; shorten_in++) {
+            reset();
+            for (uint8_t i = 0; i < 16; i++) set_note(0, 0, i, (uint8_t)(60 + i), 0);
+            transport_start();
+            run_to(12 * PULSES_PER_STEP);
+            if (queued) CHECK(transport_queue_track_pattern(0, 1));     // TRACK LOOP
+            g_seq.transport.step_triggered = false;
+            shorten_seen = 0;
+            fake_before_lock = shorten_track_0_in_section;
+            tick();
+            CHECK(fake_before_lock == NULL);
+            const bool read_before = shorten_in > 1u + queued;
+            CHECK(count_note_hits(0, 72) == (read_before ? 1u : 0u));
+            pulses(6 * PULSES_PER_STEP);
+            CHECK(count_note_hits(0, 73) == 0);                         // step 13 is hidden
+            CHECK(g_seq.transport.current_pattern[0] == queued);
+        }
+    }
+}
+
+// Playback reads the stored steps: no refresh is needed for an edit to be heard.
+static void test_edit_heard_next_occurrence(void) {
+    set_length(0, 0, 4);
+    set_note(0, 0, 1, 60, 0);
+    transport_start();
+    run_through_step(1);
+    CHECK(count_note_hits(0, 60) == 1);
+    pattern_set_step(0, 0, 1, 67, 100, STEP_FLAG_ACTIVE);
+    pattern_set_step(0, 0, 3, 69, 100, STEP_FLAG_ACTIVE);
+    run_through_step(3);
+    CHECK(count_note_hits(0, 69) == 1 && count_note_hits(0, 67) == 0);
+    run_through_step(5);
+    CHECK(count_note_hits(0, 67) == 1 && count_note_hits(0, 60) == 1);
+}
+
 int main(void) {
     unsigned tests = 0;
     seq_lock_init();
@@ -3202,6 +3268,10 @@ int main(void) {
     RUN(test_stopped_selection_survives_start);
     RUN(test_independent_track_queues);
     RUN(test_shorten_wraps_without_skipping_start);
+    RUN(test_playhead_none_is_ffff);
+    RUN(test_gate_formula_matches_division);
+    RUN(test_shortened_between_sections_never_plays_hidden_step);
+    RUN(test_edit_heard_next_occurrence);
     RUN(test_lengthen_keeps_playhead);
     RUN(test_queued_edit_is_heard_at_switch);
     RUN(test_song_preserves_unchanged_polymeter);

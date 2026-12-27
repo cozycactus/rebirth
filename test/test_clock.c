@@ -112,7 +112,7 @@ static void reset(clock_source_t source) {
     wire_time = false;
     timer_hw->timerawl = 1000;
     midi_init();
-    for (uint8_t p = 0; p < MAX_PATTERNS; p++) pattern_init(&g_seq.patterns[p], p);
+    patterns_init();
     for (uint8_t track = 0; track < NUM_TRACKS; track++) {
         g_seq.transport.queued_pattern[track] = NO_QUEUED_PATTERN;
     }
@@ -125,18 +125,18 @@ static void reset(clock_source_t source) {
 }
 
 static void set_note(uint8_t pattern, uint8_t track, uint8_t step, uint8_t note, uint8_t flags) {
-    pattern_set_step(&g_seq.patterns[pattern], track, step, note, 100, STEP_FLAG_ACTIVE | flags);
+    pattern_set_step(pattern, track, step, note, 100, STEP_FLAG_ACTIVE | flags);
     sequencer_refresh_track_playback(track, pattern);
 }
 
 static void set_length(uint8_t pattern, uint8_t track, uint8_t length) {
-    pattern_set_track_length(&g_seq.patterns[pattern], track, length);
+    pattern_set_track_length(pattern, track, length);
     sequencer_refresh_track_playback(track, pattern);
 }
 
 // A note on every step of track 0 (channel 0, note 40 + step).
 static void every_step(void) {
-    for (uint8_t s = 0; s < STEPS_PER_PATTERN; s++) set_note(0, 0, s, (uint8_t)(40 + s), 0);
+    for (uint8_t s = 0; s < STEPS_PER_BAR; s++) set_note(0, 0, s, (uint8_t)(40 + s), 0);
 }
 
 static bool following(void) { return ext_following; }
@@ -310,7 +310,7 @@ static void check_rate(uint32_t interval) {
     run_until(last + interval - interval / 8);
     CHECK(g_seq.transport.pulse_count == 4u * 96u);
     CHECK(count_byte(MIDI_CLOCK) == 96);
-    for (uint8_t s = 0; s < STEPS_PER_PATTERN; s++) CHECK(note_ons(0, (uint8_t)(40 + s)) == 1);
+    for (uint8_t s = 0; s < STEPS_PER_BAR; s++) CHECK(note_ons(0, (uint8_t)(40 + s)) == 1);
     CHECK(jitter_stats.ext_catchups == 0 && jitter_stats.ext_dropped == 0);
 }
 
@@ -355,7 +355,7 @@ static void test_early_and_late_clocks_lose_and_double_nothing(void) {
     }
     run_until(last + T145 - 100);           // the last Clock's three later pulses ran
     CHECK(g_seq.transport.pulse_count == 4u * 96u);
-    for (uint8_t s = 0; s < STEPS_PER_PATTERN; s++) CHECK(note_ons(0, (uint8_t)(40 + s)) == 1);
+    for (uint8_t s = 0; s < STEPS_PER_BAR; s++) CHECK(note_ons(0, (uint8_t)(40 + s)) == 1);
     CHECK(count_byte(MIDI_CLOCK) == 96);
     CHECK(jitter_stats.ext_max_dev_us > 3000 && jitter_stats.ext_dropped == 0);
 }
@@ -398,8 +398,8 @@ static void test_the_backlog_is_capped(void) {
 
 static void make_kit(uint8_t track, uint8_t channel) {
     for (uint8_t p = 0; p < MAX_PATTERNS; p++) {
-        g_seq.patterns[p].tracks[track].type = TRACK_TYPE_KIT;
-        g_seq.patterns[p].tracks[track].midi_channel = channel;
+        g_seq.store.locations[p].tracks[track].type = TRACK_TYPE_KIT;
+        g_seq.store.locations[p].tracks[track].midi_channel = channel;
         sequencer_refresh_track_playback(track, p);
     }
 }
@@ -408,12 +408,12 @@ static void test_two_kits_flamming_through_bursts_never_overflow(void) {
     reset(CLOCK_SOURCE_EXT);
     make_kit(4, 9);
     make_kit(5, 10);
-    for (uint8_t s = 0; s < STEPS_PER_PATTERN; s++) {
+    for (uint8_t s = 0; s < STEPS_PER_BAR; s++) {
         uint32_t word = 0;
         for (uint8_t lane = 1; lane < KIT_LANES; lane++) word = kit_set(word, lane, KIT_FLAM);
         word = kit_set(word, KIT_LANE_AC, KIT_NOTE);
-        g_seq.patterns[0].kit_steps[4][s] = word;
-        g_seq.patterns[0].kit_steps[5][s] = word;
+        clip_set_kit(&g_seq.store, 0, 4, s, word);
+        clip_set_kit(&g_seq.store, 0, 5, s, word);
     }
     sequencer_refresh_track_playback(4, 0);
     sequencer_refresh_track_playback(5, 0);
@@ -465,16 +465,16 @@ static void test_clock_out_leaves_within_four_bytes_of_clock_in(void) {
         flammed = kit_set(flammed, lane, KIT_FLAM);
         plain = kit_set(plain, lane, KIT_NOTE);
     }
-    for (uint8_t s = 0; s < STEPS_PER_PATTERN; s++) {
-        g_seq.patterns[0].kit_steps[4][s] = flammed;
-        g_seq.patterns[0].kit_steps[5][s] = plain;
+    for (uint8_t s = 0; s < STEPS_PER_BAR; s++) {
+        clip_set_kit(&g_seq.store, 0, 4, s, flammed);
+        clip_set_kit(&g_seq.store, 0, 5, s, plain);
     }
     sequencer_refresh_track_playback(4, 0);
     sequencer_refresh_track_playback(5, 0);
     for (uint8_t track = 0; track < PANEL_TRACKS; track++) {
         if (track == 4 || track == 5) continue;
-        g_seq.patterns[0].tracks[track].type = TRACK_TYPE_SYNTH;
-        for (uint8_t s = 0; s < STEPS_PER_PATTERN; s++) set_note(0, track, s, (uint8_t)(60 + s), 0);
+        g_seq.store.locations[0].tracks[track].type = TRACK_TYPE_SYNTH;
+        for (uint8_t s = 0; s < STEPS_PER_BAR; s++) set_note(0, track, s, (uint8_t)(60 + s), 0);
     }
     wire_time = true;                       // the wire takes 320 us a byte from here
     fake_uart_run_until(now());
@@ -647,7 +647,7 @@ static void build_arrangement(play_mode_t mode) {
     for (uint8_t loc = 0; loc < 3; loc++) {
         for (uint8_t tr = 0; tr < 4; tr++) {
             set_length(loc, tr, lengths[loc][tr]);
-            for (uint8_t s = 0; s < STEPS_PER_PATTERN; s++) {
+            for (uint8_t s = 0; s < STEPS_PER_BAR; s++) {
                 set_note(loc, tr, s, (uint8_t)(20 + loc * 16 + s), 0);
             }
         }

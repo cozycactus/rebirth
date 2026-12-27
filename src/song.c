@@ -5,14 +5,12 @@
 
 // ─── Pattern access helpers ─────────────────────────────────────
 
-pattern_t *seq_active_pattern(uint8_t track) {
-    if (track >= NUM_TRACKS) track = 0;
-    return &g_seq.patterns[g_seq.active_pattern[track]];
+uint8_t seq_active_pattern(uint8_t track) {
+    return g_seq.active_pattern[track < NUM_TRACKS ? track : 0];
 }
 
-pattern_t *seq_playing_pattern(uint8_t track) {
-    if (track >= NUM_TRACKS) track = 0;
-    return &g_seq.patterns[g_seq.transport.current_pattern[track]];
+uint8_t seq_playing_pattern(uint8_t track) {
+    return g_seq.transport.current_pattern[track < NUM_TRACKS ? track : 0];
 }
 
 // ─── Song editing ───────────────────────────────────────────────
@@ -239,19 +237,12 @@ void seq_set_track_mute(uint8_t track, bool muted) {
     seq_unlock(lock_state);
 }
 
-// Called with no lock held: each refresh takes seq_lock itself.
-static void refresh_track_rows(uint8_t track) {
-    for (uint8_t p = 0; p < MAX_PATTERNS; p++) {
-        sequencer_refresh_track_playback(track, p);
-    }
-}
-
 track_mask_t seq_kit_tracks(void) {
     track_mask_t mask = 0;
     // One location per lock section, as below.
     for (uint8_t p = 0; p < MAX_PATTERNS; p++) {
         uint32_t lock_state = seq_lock();
-        mask |= kit_track_mask(&g_seq.patterns[p], 1);
+        mask |= kit_track_mask(&g_seq.store.locations[p], 1);
         seq_unlock(lock_state);
     }
     return mask;
@@ -269,17 +260,17 @@ bool seq_set_track_config(uint8_t track, const track_config_t *config) {
             if (count >= MAX_KIT_TRACKS) return false;
         }
     }
-    // One location per lock section keeps Core 0's interrupts-off windows short;
-    // Core 1 reads routing only from the prepared rows refreshed below.
+    // One location per lock section keeps Core 0's interrupts-off windows short.
     for (uint8_t p = 0; p < MAX_PATTERNS; p++) {
         uint32_t lock_state = seq_lock();
         // Routing is the track's; the stored mute stays per location.
-        bool muted = g_seq.patterns[p].tracks[track].muted;
-        g_seq.patterns[p].tracks[track] = *config;
-        g_seq.patterns[p].tracks[track].muted = muted;
+        bool muted = g_seq.store.locations[p].tracks[track].muted;
+        g_seq.store.locations[p].tracks[track] = *config;
+        g_seq.store.locations[p].tracks[track].muted = muted;
         seq_unlock(lock_state);
     }
-    refresh_track_rows(track);
+    // A clip counts by the layer its type plays.
+    for (uint8_t p = 0; p < MAX_PATTERNS; p++) sequencer_refresh_track_playback(track, p);
     return true;
 }
 
@@ -290,24 +281,16 @@ void seq_set_kit_config(uint8_t track, const kit_config_t *config) {
     uint32_t lock_state = seq_lock();
     g_seq.kit_config[track] = clamped;
     seq_unlock(lock_state);
-    refresh_track_rows(track);
 }
 
 void seq_clear_stored_mutes(track_mask_t mask) {
-    track_mask_t cleared = 0;
-    // Stored mutes reach Core 1 only through the prepared rows refreshed below,
-    // so they are cleared one location per lock section.
+    // One location per lock section keeps Core 0's interrupts-off windows short.
     for (uint8_t p = 0; p < MAX_PATTERNS; p++) {
         uint32_t lock_state = seq_lock();
         for (uint8_t track = 0; track < NUM_TRACKS; track++) {
-            if (!(mask & TRACK_BIT(track)) || !g_seq.patterns[p].tracks[track].muted) continue;
-            g_seq.patterns[p].tracks[track].muted = false;
-            cleared |= TRACK_BIT(track);
+            if (mask & TRACK_BIT(track)) g_seq.store.locations[p].tracks[track].muted = false;
         }
         seq_unlock(lock_state);
-    }
-    for (uint8_t track = 0; track < NUM_TRACKS; track++) {
-        if (cleared & TRACK_BIT(track)) refresh_track_rows(track);
     }
 }
 
@@ -329,7 +312,7 @@ track_mask_t seq_track_mutes_locked(void) {
     track_mask_t mutes = g_seq.track_mutes;
     for (uint8_t track = 0; track < NUM_TRACKS; track++) {
         uint8_t playing = g_seq.transport.current_pattern[track];
-        if (playing < MAX_PATTERNS && g_seq.patterns[playing].tracks[track].muted) {
+        if (playing < MAX_PATTERNS && g_seq.store.locations[playing].tracks[track].muted) {
             mutes |= TRACK_BIT(track);
         }
     }

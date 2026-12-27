@@ -11,14 +11,21 @@ set(REBIRTH_HOST_DEFS REBIRTH_HOST_TEST=1)
 add_executable(test_pattern
     test_pattern.c
     ${REBIRTH_SRC}/pattern.c
+    ${REBIRTH_SRC}/clip.c
 )
 target_include_directories(test_pattern PRIVATE ${REBIRTH_INC})
 target_compile_definitions(test_pattern PRIVATE ${REBIRTH_HOST_DEFS})
+
+# The clip store on its own: plain C, no fakes.
+add_executable(test_clip test_clip.c ${REBIRTH_SRC}/clip.c)
+target_include_directories(test_clip PRIVATE ${REBIRTH_INC})
+add_test(NAME clip_tests COMMAND test_clip)
 
 add_executable(test_kit
     test_kit.c
     ${REBIRTH_SRC}/kit.c
     ${REBIRTH_SRC}/pattern.c
+    ${REBIRTH_SRC}/clip.c
 )
 target_include_directories(test_kit PRIVATE ${REBIRTH_INC})
 target_compile_definitions(test_kit PRIVATE ${REBIRTH_HOST_DEFS})
@@ -39,6 +46,7 @@ add_executable(test_song
     fakes/fake_hardware.c
     ${REBIRTH_SRC}/song.c
     ${REBIRTH_SRC}/pattern.c
+    ${REBIRTH_SRC}/clip.c
     ${REBIRTH_SRC}/kit.c
     ${REBIRTH_SRC}/shared_state.c
     ${REBIRTH_SRC}/sequencer.c
@@ -54,6 +62,7 @@ add_executable(test_playback
     fakes/fake_hardware.c
     ${REBIRTH_SRC}/song.c
     ${REBIRTH_SRC}/pattern.c
+    ${REBIRTH_SRC}/clip.c
     ${REBIRTH_SRC}/kit.c
     ${REBIRTH_SRC}/shared_state.c
     ${REBIRTH_SRC}/midi_out.c
@@ -81,6 +90,7 @@ add_executable(test_clock
     test_clock.c
     fakes/fake_hardware.c
     ${REBIRTH_SRC}/pattern.c
+    ${REBIRTH_SRC}/clip.c
     ${REBIRTH_SRC}/kit.c
     ${REBIRTH_SRC}/song.c
     ${REBIRTH_SRC}/shared_state.c
@@ -97,6 +107,7 @@ add_executable(test_storage
     fakes/fake_hardware.c
     ${REBIRTH_SRC}/sequencer.c
     ${REBIRTH_SRC}/pattern.c
+    ${REBIRTH_SRC}/clip.c
     ${REBIRTH_SRC}/kit.c
     ${REBIRTH_SRC}/song.c
     ${REBIRTH_SRC}/shared_state.c
@@ -104,12 +115,30 @@ add_executable(test_storage
     ${REBIRTH_SRC}/clock_in.c
 )
 target_include_directories(test_storage PRIVATE ${REBIRTH_INC} ${CMAKE_SOURCE_DIR}/fakes)
+target_compile_definitions(test_storage PRIVATE FIXTURE_DIR="${CMAKE_SOURCE_DIR}/fixtures")
 add_test(NAME storage_tests COMMAND test_storage)
+
+# Writes test/fixtures; not a test, and not built unless asked for.
+add_executable(make_fixtures EXCLUDE_FROM_ALL
+    tools/make_fixtures.c
+    fakes/fake_hardware.c
+    ${REBIRTH_SRC}/sequencer.c
+    ${REBIRTH_SRC}/pattern.c
+    ${REBIRTH_SRC}/clip.c
+    ${REBIRTH_SRC}/kit.c
+    ${REBIRTH_SRC}/song.c
+    ${REBIRTH_SRC}/shared_state.c
+    ${REBIRTH_SRC}/midi_out.c
+    ${REBIRTH_SRC}/clock_in.c
+    ${REBIRTH_SRC}/midi_song.c
+)
+target_include_directories(make_fixtures PRIVATE ${CMAKE_SOURCE_DIR} ${REBIRTH_INC} ${CMAKE_SOURCE_DIR}/fakes)
 
 add_executable(test_ui
     test_ui.c
     fakes/fake_hardware.c
     ${REBIRTH_SRC}/pattern.c
+    ${REBIRTH_SRC}/clip.c
     ${REBIRTH_SRC}/kit.c
     ${REBIRTH_SRC}/song.c
     ${REBIRTH_SRC}/shared_state.c
@@ -131,6 +160,7 @@ add_executable(test_session
     ${REBIRTH_SRC}/session.c
     ${REBIRTH_SRC}/sequencer.c
     ${REBIRTH_SRC}/pattern.c
+    ${REBIRTH_SRC}/clip.c
     ${REBIRTH_SRC}/kit.c
     ${REBIRTH_SRC}/song.c
     ${REBIRTH_SRC}/shared_state.c
