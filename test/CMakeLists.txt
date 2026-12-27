@@ -15,6 +15,11 @@ add_executable(test_pattern
 target_include_directories(test_pattern PRIVATE ${REBIRTH_INC})
 target_compile_definitions(test_pattern PRIVATE ${REBIRTH_HOST_DEFS})
 
+# The clip store on its own: plain C, no fakes.
+add_executable(test_clip test_clip.c ${REBIRTH_SRC}/clip.c)
+target_include_directories(test_clip PRIVATE ${REBIRTH_INC})
+add_test(NAME clip_tests COMMAND test_clip)
+
 add_executable(test_kit
     test_kit.c
     ${REBIRTH_SRC}/kit.c
