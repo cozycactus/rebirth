@@ -4,18 +4,10 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include "seq_types.h"
 
 // ─── Configuration ──────────────────────────────────────────────
 
-#define PANEL_TRACKS        8
-#define NUM_TRACKS          64
-typedef uint64_t track_mask_t;
-#define TRACK_BIT(track) (UINT64_C(1) << (track))
-#define ALL_TRACKS UINT64_MAX
-#define STEPS_PER_PATTERN   16
-#define PATTERN_BANKS       4
-#define PATTERNS_PER_BANK   8
-#define MAX_PATTERNS        (PATTERN_BANKS * PATTERNS_PER_BANK)
 #define MAX_SONG_ENTRIES    384
 #define NO_QUEUED_PATTERN   0xFF
 #define PPQN                96      // Pulses per quarter note
@@ -68,34 +60,6 @@ typedef struct {
     uint8_t flags;          // STEP_FLAG_*
 } step_t;
 
-typedef enum {
-    TRACK_TYPE_SYNTH,       // Melodic — uses note field
-    TRACK_TYPE_DRUM,        // Percussive — fixed note per track
-    TRACK_TYPE_KIT,         // 909 drum machine over MIDI — 12 lanes per step
-} track_type_t;
-
-// Kit lanes: 0 AC, 1 BD, 2 SD, 3 LT, 4 MT, 5 HT, 6 RS, 7 CP, 8 CH, 9 OH, 10 CC, 11 RC.
-// Voice v is lane v + 1. A step word holds lane i in bits 2i..2i+1.
-#define KIT_LANES       12
-#define KIT_VOICES      11
-#define KIT_LANE_AC     0
-#define KIT_LANE_BD     1
-#define KIT_LANE_SD     2
-#define KIT_LANE_CH     8
-#define KIT_LANE_OH     9
-#define KIT_TRACK_SLOTS 8
-#define MAX_KIT_TRACKS  2
-#define KIT_FLAM_MIN    1
-#define KIT_FLAM_MAX    12
-
-typedef enum { KIT_OFF = 0, KIT_NOTE = 1, KIT_ACCENT = 2, KIT_FLAM = 3 } kit_value_t;
-
-typedef struct {
-    uint8_t note[KIT_VOICES];          // lane order BD..RC
-    uint8_t vel_normal, vel_accent, vel_max;
-    uint8_t flam_pulses;
-} kit_config_t;
-
 // Rows of a kit track's config screen, in order (OUTPUT and CV are not used by a kit).
 typedef enum {
     KIT_PARAM_TYPE,
@@ -109,12 +73,6 @@ typedef enum {
     KIT_PARAM_COUNT = KIT_PARAM_NOTE + KIT_VOICES,
 } kit_param_t;
 
-typedef enum {
-    OUTPUT_MIDI_ONLY,
-    OUTPUT_CV_GATE,
-    OUTPUT_BOTH,
-} output_mode_t;
-
 // SYNTH uses the NOTE row's space for CV/Gate. DRUM keeps its NOTE row.
 typedef enum {
     TRACK_PARAM_TYPE,
@@ -127,23 +85,13 @@ typedef enum {
 } track_param_t;
 
 typedef struct {
-    track_type_t type;
-    uint8_t      midi_channel;      // 0–15
-    uint8_t      drum_note;         // Fixed note for drum tracks
-    output_mode_t output_mode;
-    uint8_t      cv_channel;        // 0–3 (which CV/Gate pair)
-    uint8_t      gate_length_pct;   // Gate length as % of step (10–100)
-    bool         muted;
-} track_config_t;
-
-typedef struct {
-    step_t         steps[NUM_TRACKS][STEPS_PER_PATTERN];
+    step_t         steps[NUM_TRACKS][STEPS_PER_BAR];
     track_config_t tracks[NUM_TRACKS];
     uint8_t        length;          // Default/fallback step count: 1-16
     uint8_t        track_length[NUM_TRACKS]; // Per-track/section step count: 1-16
     uint8_t        swing;           // 0–99, percentage of swing
     char           name[9];         // 8 chars + null
-    uint32_t       kit_steps[KIT_TRACK_SLOTS][STEPS_PER_PATTERN]; // Kit step words
+    uint32_t       kit_steps[KIT_TRACK_SLOTS][STEPS_PER_BAR]; // Kit step words
 } pattern_t;
 
 // Song mode. A row is 17 words, so song_move_rows() shifts rows by words; the
@@ -209,7 +157,7 @@ typedef struct {
     uint32_t          pulse_count;      // Current pulse within pattern
     uint8_t           current_step;     // 0–15
     uint32_t          track_step_count[NUM_TRACKS]; // Next step per track; wraps at its length
-    uint8_t           current_track_step[NUM_TRACKS]; // Per-track playhead
+    uint16_t          current_track_step[NUM_TRACKS]; // Per-track playhead
     uint8_t           current_pattern[NUM_TRACKS]; // Pattern per track/section
     uint8_t           queued_pattern[NUM_TRACKS];  // Next per-track pattern (0xFF = none)
     uint16_t          song_position;    // Current entry in song
@@ -392,7 +340,7 @@ typedef struct {
     uint32_t          pulse_count;
     uint8_t           current[NUM_TRACKS];
     uint8_t           queued[NUM_TRACKS];
-    uint8_t           track_step[NUM_TRACKS];
+    uint16_t          track_step[NUM_TRACKS];   // the playhead; STEP_NONE unless playing
     track_mask_t           live_mutes;    // g_seq.track_mutes
     track_mask_t           stored_mutes;  // bit c: patterns[current[c]].tracks[c].muted
     track_mask_t           mute_pending;  // g_seq.mute_pending
@@ -496,28 +444,28 @@ void display_update(void);
 // common_row: session_common_row(&snap), 0xFF = MIXED. bar_step: global step in the
 // bar (0-15); 16 or more lights none (stopped). mode: shown as P or S at the end
 // of line 0. On a kit focus kit_lane names the lane ("SD"), kit_strip comes from
-// kit_lane_glyphs and kit_playhead is the cell's step (16 = none); kit_lane NULL
+// kit_lane_glyphs and kit_playhead is the cell's step (STEP_NONE = none); kit_lane NULL
 // on any other focus.
 void display_draw_session_view(uint8_t bank, uint8_t common_row, play_mode_t mode,
-                               uint8_t focus_track, uint8_t focus_location, uint8_t focus_length,
+                               uint8_t focus_track, uint8_t focus_location, uint16_t focus_length,
                                float bpm, launch_quant_t quant, uint8_t bar_step,
-                               const char *kit_lane, const char *kit_strip, uint8_t kit_playhead);
+                               const char *kit_lane, const char *kit_strip, uint16_t kit_playhead);
 // Session screen on a kit focus: the pixel rows of the lane strip and its playhead.
 #define DISPLAY_KIT_STRIP_Y 37
 #define DISPLAY_KIT_STRIP_H 11
 const char *display_launch_quant_name(launch_quant_t quant);
 // held_step: the step held for editing (its values replace the track info
-// line, the step is marked in the grid); -1 = none.
-void display_draw_pattern_view(const pattern_t *p, uint8_t track, uint8_t step, int8_t held_step);
+// line, the step is marked in the grid); STEP_NONE = none.
+void display_draw_pattern_view(const pattern_t *p, uint8_t track, uint16_t step, uint16_t held_step);
 // Pattern view on a kit cell: lane names the lane, strip from kit_lane_glyphs,
-// playhead the cell's step (16 = none). The BPM is drawn by the caller.
+// playhead the cell's step (STEP_NONE = none). The BPM is drawn by the caller.
 void display_draw_kit_lane_view(uint8_t track, uint8_t location, const char *lane,
-                                const char *strip, uint8_t playhead);
-void display_draw_step_edit(const pattern_t *p, uint8_t track, uint8_t step);
+                                const char *strip, uint16_t playhead);
+void display_draw_step_edit(const pattern_t *p, uint8_t track, uint16_t step);
 // One kit step word: the 12 lane values, the cursor on cursor_lane.
-void display_draw_kit_step_edit(uint8_t track, uint8_t step, uint32_t word, uint8_t cursor_lane);
+void display_draw_kit_step_edit(uint8_t track, uint16_t step, uint32_t word, uint8_t cursor_lane);
 void display_draw_pattern_select(uint8_t pattern,
-                                  uint8_t length,
+                                  uint16_t length,
                                   uint8_t queued_pat,
                                   uint8_t mutes);
 void display_draw_track_config(const track_config_t *tc, uint8_t track,

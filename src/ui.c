@@ -59,7 +59,7 @@ typedef struct {
     uint16_t step_gestures;         // steps pressed on this screen, still held
     uint16_t select_short_pending;
     uint16_t step_short_pending;    // SESSION, kit in PATTERN_VIEW: acted on at release
-    session_focus_t step_cell[STEPS_PER_PATTERN]; // cell and lane focused at each press
+    session_focus_t step_cell[STEPS_PER_BAR]; // cell and lane focused at each press
 
     // PATTERN_VIEW
     uint8_t selected_track;         // 0–7
@@ -73,7 +73,7 @@ typedef struct {
     uint16_t grid_enc_long_done[NUM_ENCODERS];  // Targets that already got that button's long press
 
     // STEP_EDIT
-    uint8_t edit_step;              // 0–15
+    uint16_t edit_step;             // 0–15
     ui_mode_t step_edit_return;     // Screen the step editor was opened from
     uint8_t kit_cursor;             // KIT_STEP_EDIT: lane under the cursor
 
@@ -173,7 +173,7 @@ static inline int8_t clamp_i8(int16_t val, int16_t lo, int16_t hi) {
 
 static uint8_t clamp_pattern_length(uint8_t len) {
     if (len < 1) return 1;
-    if (len > STEPS_PER_PATTERN) return STEPS_PER_PATTERN;
+    if (len > STEPS_PER_BAR) return STEPS_PER_BAR;
     return len;
 }
 
@@ -241,7 +241,7 @@ static void toggle_steps(uint8_t track, uint8_t location, uint16_t mask) {
     if (!mask) return;
     uint32_t lock_state = seq_lock();
     pattern_t *pat = &g_seq.patterns[location];
-    for (uint8_t s = 0; s < STEPS_PER_PATTERN; s++) {
+    for (uint8_t s = 0; s < STEPS_PER_BAR; s++) {
         if (mask & (1u << s)) toggle_step(pat, track, s);
     }
     seq_unlock(lock_state);
@@ -346,7 +346,7 @@ static void write_key_to_steps(uint8_t track, uint8_t location, uint16_t mask, b
     uint32_t lock_state = seq_lock();
     pattern_t *pat = &g_seq.patterns[location];
     bool synth = pat->tracks[track].type == TRACK_TYPE_SYNTH;
-    for (uint8_t s = 0; s < STEPS_PER_PATTERN; s++) {
+    for (uint8_t s = 0; s < STEPS_PER_BAR; s++) {
         if (!(mask & (1u << s))) continue;
         step_t *st = &pat->steps[track][s];
         if (activate && !(st->flags & STEP_FLAG_ACTIVE)) toggle_step(pat, track, s);
@@ -442,13 +442,13 @@ static void press_kit_step(session_focus_t cell, uint8_t step) {
 // act on release.
 static uint16_t handle_bound_steps(session_focus_t cell, uint16_t bind,
                                    const step_buttons_t *steps) {
-    for (uint8_t s = 0; s < STEPS_PER_PATTERN; s++) {
+    for (uint8_t s = 0; s < STEPS_PER_BAR; s++) {
         if (steps->pressed & bind & (1u << s)) ui.step_cell[s] = cell;
     }
     uint16_t long_presses;
     uint16_t short_releases = take_short_releases(&ui.step_short_pending, steps,
                                                   bind, &long_presses);
-    for (uint8_t s = 0; s < STEPS_PER_PATTERN; s++) {
+    for (uint8_t s = 0; s < STEPS_PER_BAR; s++) {
         if (!(short_releases & (1u << s))) continue;
         session_focus_t bound = ui.step_cell[s];
         if (is_kit(bound)) {
@@ -849,7 +849,7 @@ static void target_focus(session_focus_t focus) {
 
 // The kit step editor on `step` of the selected track's active cell, the lane
 // cursor on `lane`; VALUE press returns to `from`.
-static void open_kit_editor(uint8_t step, uint8_t lane, ui_mode_t from) {
+static void open_kit_editor(uint16_t step, uint8_t lane, ui_mode_t from) {
     ui.edit_step = step;
     ui.kit_cursor = lane;
     ui.step_edit_return = from;
@@ -859,7 +859,7 @@ static void open_kit_editor(uint8_t step, uint8_t lane, ui_mode_t from) {
 // The first long-pressed step opens an editor on the cell and lane it was bound
 // to at its press: the kit step editor on a kit cell, else the note editor.
 static void open_editor_on_long_press(uint16_t long_presses, ui_mode_t from) {
-    for (uint8_t s = 0; s < STEPS_PER_PATTERN; s++) {
+    for (uint8_t s = 0; s < STEPS_PER_BAR; s++) {
         if (!(long_presses & (1u << s))) continue;
         session_focus_t cell = ui.step_cell[s];
         target_focus(cell);
@@ -1050,7 +1050,7 @@ static bool edit_held_steps(pattern_t *pat, uint8_t track, uint16_t mask,
     bool changed = false;
     bool note_changed = false;
     int lowest = -1;
-    for (uint8_t s = 0; s < STEPS_PER_PATTERN; s++) {
+    for (uint8_t s = 0; s < STEPS_PER_BAR; s++) {
         if (!(mask & (1u << s))) continue;
         step_t *st = &pat->steps[track][s];
         if (!(st->flags & STEP_FLAG_ACTIVE)) {
@@ -1176,7 +1176,7 @@ static void handle_step_grid(encoder_turn_t e1, encoder_turn_t e2,
             edit_held_steps(pat, track, long_late[1], 0, 0, BTN_NONE, BTN_LONG_PRESS)) {
             changed = true;
         }
-        for (uint8_t s = 0; s < STEPS_PER_PATTERN; s++) {
+        for (uint8_t s = 0; s < STEPS_PER_BAR; s++) {
             if (taps & (1u << s)) {
                 toggle_step(pat, track, s);
                 changed = true;
@@ -1282,7 +1282,7 @@ static void handle_kit_step_edit(encoder_turn_t e1, encoder_turn_t e2,
 
     // Step buttons: another step within the length.
     uint16_t selectable = steps->pressed & steps_within_length(track, location);
-    for (uint8_t s = 0; s < STEPS_PER_PATTERN; s++) {
+    for (uint8_t s = 0; s < STEPS_PER_BAR; s++) {
         if (selectable & (1u << s)) {
             ui.edit_step = s;
             break;
@@ -1315,7 +1315,7 @@ static void handle_step_edit(encoder_turn_t e1, encoder_turn_t e2,
 
     // Step buttons: select which step to edit
     if (steps->pressed) {
-        for (int s = 0; s < STEPS_PER_PATTERN; s++) {
+        for (int s = 0; s < STEPS_PER_BAR; s++) {
             if (steps->pressed & (1u << s)) {
                 ui.edit_step = s;
                 break;
@@ -1325,7 +1325,7 @@ static void handle_step_edit(encoder_turn_t e1, encoder_turn_t e2,
 
     // Step button long press: toggle step active
     if (steps->long_pressed) {
-        for (int s = 0; s < STEPS_PER_PATTERN; s++) {
+        for (int s = 0; s < STEPS_PER_BAR; s++) {
             if (steps->long_pressed & (1u << s)) {
                 toggle_step(pat, track, s);
                 changed = true;
@@ -1474,7 +1474,7 @@ static void handle_pattern_select(encoder_turn_t e1, encoder_turn_t e2,
         uint32_t lock_state = seq_lock();
         pattern_t *selected = &g_seq.patterns[ui.select_pattern];
         uint8_t len = pattern_get_track_length(selected, ui.selected_track);
-        if (len < STEPS_PER_PATTERN) {
+        if (len < STEPS_PER_BAR) {
             pattern_set_track_length(selected, ui.selected_track, len + 1);
             changed = true;
         }
@@ -1536,13 +1536,13 @@ static bool eighth_blink_on(uint32_t pulse) {
 }
 
 // A cell's playhead: its step while the transport plays it (the playing
-// location of its track) within `length`, else STEPS_PER_PATTERN (none). Uses
+// location of its track) within `length`, else STEP_NONE. Uses
 // the frame's snapshot; takes no lock.
-static uint8_t cell_playhead(const transport_snapshot_t *snap, uint8_t track,
-                             uint8_t location, uint8_t length) {
-    uint8_t step = snap->track_step[track];
+static uint16_t cell_playhead(const transport_snapshot_t *snap, uint8_t track,
+                              uint8_t location, uint16_t length) {
+    uint16_t step = snap->track_step[track];
     bool playing = snap->state == TRANSPORT_PLAYING && snap->current[track] == location;
-    return playing && step < length ? step : STEPS_PER_PATTERN;
+    return playing && step < length ? step : STEP_NONE;
 }
 
 // Session step LEDs: the focused cell's active steps (on a kit, the focused
@@ -1554,10 +1554,10 @@ static uint16_t build_session_mask(const transport_snapshot_t *snap) {
     const pattern_t *pat = &g_seq.patterns[focus.location];
     uint16_t mask = build_cell_mask(pat, focus.track, focus.lane);
 
-    uint8_t playhead = cell_playhead(
+    uint16_t playhead = cell_playhead(
         snap, focus.track, focus.location,
         clamp_pattern_length(pattern_get_track_length(pat, focus.track)));
-    if (playhead < STEPS_PER_PATTERN && eighth_blink_on(snap->pulse_count)) {
+    if (playhead < STEPS_PER_BAR && eighth_blink_on(snap->pulse_count)) {
         mask ^= (uint16_t)(1u << playhead);
     }
     return mask;
@@ -1625,7 +1625,7 @@ static void update_step_leds(void) {
                 : build_step_activity_mask(p, ui.selected_track);
 
             // Keep selected step obvious while editing.
-            if (ui.edit_step < STEPS_PER_PATTERN) {
+            if (ui.edit_step < STEPS_PER_BAR) {
                 if (ui.led_anim_phase) {
                     mask |= (uint16_t)(1u << ui.edit_step);
                 } else {
@@ -2023,11 +2023,11 @@ static void render_session_view(const transport_snapshot_t *snap) {
     const pattern_t *pat = &g_seq.patterns[focus.location];
     uint8_t length = clamp_pattern_length(pattern_get_track_length(pat, focus.track));
     uint8_t bar_step = snap->state == TRANSPORT_PLAYING
-        ? (uint8_t)((snap->pulse_count / PULSES_PER_STEP) % STEPS_PER_PATTERN)
-        : STEPS_PER_PATTERN;    // none
+        ? (uint8_t)((snap->pulse_count / PULSES_PER_STEP) % STEPS_PER_BAR)
+        : STEPS_PER_BAR;    // none
     const char *lane = NULL;
-    char strip[STEPS_PER_PATTERN + 1];
-    uint8_t playhead = STEPS_PER_PATTERN;
+    char strip[STEPS_PER_BAR + 1];
+    uint16_t playhead = STEP_NONE;
     if (kit_is_cell(pat, focus.track)) {
         lane = kit_lane_name(focus.lane);
         kit_lane_glyphs(pat->kit_steps[focus.track], focus.lane, length, strip);
@@ -2048,13 +2048,13 @@ static void render_pattern_view(const transport_snapshot_t *snap) {
     if (kit_is_cell(pat, track)) {
         uint8_t lane = session_kit_lane(track);
         uint8_t length = clamp_pattern_length(pattern_get_track_length(pat, track));
-        char strip[STEPS_PER_PATTERN + 1];
+        char strip[STEPS_PER_BAR + 1];
         kit_lane_glyphs(pat->kit_steps[track], lane, length, strip);
         display_draw_kit_lane_view(track, location, kit_lane_name(lane), strip,
                                    cell_playhead(snap, track, location, length));
     } else {
-        int8_t held_step = -1;              // lowest held step, -1 = none
-        for (int8_t s = 0; s < STEPS_PER_PATTERN; s++) {
+        uint16_t held_step = STEP_NONE;     // lowest held step
+        for (uint8_t s = 0; s < STEPS_PER_BAR; s++) {
             if (ui.grid_hold & (1u << s)) { held_step = s; break; }
         }
         display_draw_pattern_view(pat, track, g_seq.transport.current_track_step[track],

@@ -16,9 +16,9 @@ void pattern_init(pattern_t *p, uint8_t index) {
         p->tracks[t].muted = false;
     }
 
-    p->length = STEPS_PER_PATTERN;
+    p->length = STEPS_PER_BAR;
     for (int t = 0; t < NUM_TRACKS; t++) {
-        p->track_length[t] = STEPS_PER_PATTERN;
+        p->track_length[t] = STEPS_PER_BAR;
     }
     p->swing = 50;  // Straight (no swing)
     snprintf(p->name, sizeof(p->name), "P%c%d",
@@ -27,20 +27,20 @@ void pattern_init(pattern_t *p, uint8_t index) {
 
 void pattern_set_step(pattern_t *p, uint8_t track, uint8_t step,
                       uint8_t note, uint8_t velocity, uint8_t flags) {
-    if (track >= NUM_TRACKS || step >= STEPS_PER_PATTERN) return;
+    if (track >= NUM_TRACKS || step >= STEPS_PER_BAR) return;
     p->steps[track][step].note = note;
     p->steps[track][step].velocity = velocity;
     p->steps[track][step].flags = flags;
 }
 
 void pattern_clear_step(pattern_t *p, uint8_t track, uint8_t step) {
-    if (track >= NUM_TRACKS || step >= STEPS_PER_PATTERN) return;
+    if (track >= NUM_TRACKS || step >= STEPS_PER_BAR) return;
     memset(&p->steps[track][step], 0, sizeof(step_t));
     if (track < KIT_TRACK_SLOTS) p->kit_steps[track][step] = 0;
 }
 
 void pattern_toggle_step(pattern_t *p, uint8_t track, uint8_t step) {
-    if (track >= NUM_TRACKS || step >= STEPS_PER_PATTERN) return;
+    if (track >= NUM_TRACKS || step >= STEPS_PER_BAR) return;
     step_t *s = &p->steps[track][step];
     s->flags ^= STEP_FLAG_ACTIVE;
     if (s->flags & STEP_FLAG_ACTIVE) {
@@ -80,13 +80,13 @@ static void shift_track_steps(step_t *steps, int8_t direction) {
 
     step_t tmp;
     if (direction > 0) {
-        tmp = steps[STEPS_PER_PATTERN - 1];
-        memmove(&steps[1], &steps[0], (STEPS_PER_PATTERN - 1) * sizeof(step_t));
+        tmp = steps[STEPS_PER_BAR - 1];
+        memmove(&steps[1], &steps[0], (STEPS_PER_BAR - 1) * sizeof(step_t));
         steps[0] = tmp;
     } else {
         tmp = steps[0];
-        memmove(&steps[0], &steps[1], (STEPS_PER_PATTERN - 1) * sizeof(step_t));
-        steps[STEPS_PER_PATTERN - 1] = tmp;
+        memmove(&steps[0], &steps[1], (STEPS_PER_BAR - 1) * sizeof(step_t));
+        steps[STEPS_PER_BAR - 1] = tmp;
     }
 }
 
@@ -95,13 +95,13 @@ static void shift_kit_steps(uint32_t *words, int8_t direction) {
 
     uint32_t tmp;
     if (direction > 0) {
-        tmp = words[STEPS_PER_PATTERN - 1];
-        memmove(&words[1], &words[0], (STEPS_PER_PATTERN - 1) * sizeof(uint32_t));
+        tmp = words[STEPS_PER_BAR - 1];
+        memmove(&words[1], &words[0], (STEPS_PER_BAR - 1) * sizeof(uint32_t));
         words[0] = tmp;
     } else {
         tmp = words[0];
-        memmove(&words[0], &words[1], (STEPS_PER_PATTERN - 1) * sizeof(uint32_t));
-        words[STEPS_PER_PATTERN - 1] = tmp;
+        memmove(&words[0], &words[1], (STEPS_PER_BAR - 1) * sizeof(uint32_t));
+        words[STEPS_PER_BAR - 1] = tmp;
     }
 }
 
@@ -124,14 +124,14 @@ uint8_t pattern_get_track_length(const pattern_t *p, uint8_t track) {
         len = p->track_length[track];
     }
     if (len < 1) return 1;
-    if (len > STEPS_PER_PATTERN) return STEPS_PER_PATTERN;
+    if (len > STEPS_PER_BAR) return STEPS_PER_BAR;
     return len;
 }
 
 void pattern_set_track_length(pattern_t *p, uint8_t track, uint8_t length) {
     if (track >= NUM_TRACKS) return;
     if (length < 1) length = 1;
-    if (length > STEPS_PER_PATTERN) length = STEPS_PER_PATTERN;
+    if (length > STEPS_PER_BAR) length = STEPS_PER_BAR;
     p->track_length[track] = length;
 }
 

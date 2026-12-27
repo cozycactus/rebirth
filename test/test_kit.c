@@ -95,9 +95,9 @@ static void test_lane_names(void) {
 }
 
 static void test_has_clip(void) {
-    uint32_t steps[STEPS_PER_PATTERN] = {0};
+    uint32_t steps[STEPS_PER_BAR] = {0};
     steps[3] = kit_set(0, KIT_LANE_AC, 1);
-    CHECK(!kit_cell_has_clip(steps, STEPS_PER_PATTERN));
+    CHECK(!kit_cell_has_clip(steps, STEPS_PER_BAR));
     steps[5] = kit_set(0, 2, 1);
     CHECK(!kit_cell_has_clip(steps, 5));
     CHECK(kit_cell_has_clip(steps, 6));
@@ -132,11 +132,11 @@ static void test_cell_mask(void) {
 }
 
 static void test_glyphs(void) {
-    uint32_t steps[STEPS_PER_PATTERN] = {0};
+    uint32_t steps[STEPS_PER_BAR] = {0};
     steps[0] = kit_set(0, 2, 1);
     steps[1] = kit_set(0, 2, 2);
     steps[2] = kit_set(0, 2, 3);
-    char out[STEPS_PER_PATTERN + 1];
+    char out[STEPS_PER_BAR + 1];
     kit_lane_glyphs(steps, 2, 6, out);
     CHECK(strlen(out) == 16);
     CHECK(memcmp(out, "oOf...          ", 17) == 0);
@@ -170,12 +170,12 @@ static void test_pattern_helpers_move_kit_steps(void) {
     CHECK(p.kit_steps[3][4] == 0 && p.kit_steps[3][15] == 0 && p.kit_steps[4][4] == 7);
     pattern_clear(&p);
     for (int t = 0; t < KIT_TRACK_SLOTS; t++)
-        for (int s = 0; s < STEPS_PER_PATTERN; s++) CHECK(p.kit_steps[t][s] == 0);
+        for (int s = 0; s < STEPS_PER_BAR; s++) CHECK(p.kit_steps[t][s] == 0);
 
     memset(p.kit_steps, 0xFF, sizeof(p.kit_steps));
     pattern_init(&p, 0);
     for (int t = 0; t < KIT_TRACK_SLOTS; t++)
-        for (int s = 0; s < STEPS_PER_PATTERN; s++) CHECK(p.kit_steps[t][s] == 0);
+        for (int s = 0; s < STEPS_PER_BAR; s++) CHECK(p.kit_steps[t][s] == 0);
 }
 
 int main(void) {

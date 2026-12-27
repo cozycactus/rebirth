@@ -79,8 +79,8 @@ const char *kit_lane_name(uint8_t lane) {
     return lane < KIT_LANES ? lane_names[lane] : "??";
 }
 
-bool kit_cell_has_clip(const uint32_t steps[STEPS_PER_PATTERN], uint8_t length) {
-    if (length > STEPS_PER_PATTERN) length = STEPS_PER_PATTERN;
+bool kit_cell_has_clip(const uint32_t steps[STEPS_PER_BAR], uint8_t length) {
+    if (length > STEPS_PER_BAR) length = STEPS_PER_BAR;
     for (uint8_t s = 0; s < length; s++) {
         // Bits 2..23 are the voice lanes; AC (bits 0..1) alone is not a clip.
         if (steps[s] & 0x00FFFFFCu) return true;
@@ -117,10 +117,10 @@ char kit_value_glyph(uint8_t value) {
     return glyph[value & 3u];
 }
 
-void kit_lane_glyphs(const uint32_t steps[STEPS_PER_PATTERN], uint8_t lane, uint8_t length,
-                     char out[STEPS_PER_PATTERN + 1]) {
-    for (uint8_t s = 0; s < STEPS_PER_PATTERN; s++) {
+void kit_lane_glyphs(const uint32_t steps[STEPS_PER_BAR], uint8_t lane, uint8_t length,
+                     char out[STEPS_PER_BAR + 1]) {
+    for (uint8_t s = 0; s < STEPS_PER_BAR; s++) {
         out[s] = s < length ? kit_value_glyph(kit_get(steps[s], lane)) : ' ';
     }
-    out[STEPS_PER_PATTERN] = '\0';
+    out[STEPS_PER_BAR] = '\0';
 }

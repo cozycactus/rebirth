@@ -23,7 +23,7 @@ bool kit_config_valid(const kit_config_t *c);
 const char *kit_lane_name(uint8_t lane);
 
 // True when any voice lane (not AC) is non-zero within the first `length` steps.
-bool kit_cell_has_clip(const uint32_t steps[STEPS_PER_PATTERN], uint8_t length);
+bool kit_cell_has_clip(const uint32_t steps[STEPS_PER_BAR], uint8_t length);
 // A kit cell: track `track` of pattern `p` has its own type KIT. The one rule for
 // which data a cell plays and which editor the panel shows for it.
 bool kit_is_cell(const pattern_t *p, uint8_t track);
@@ -35,8 +35,8 @@ track_mask_t kit_track_mask(const pattern_t *patterns, uint8_t count);
 // The glyph of a lane value: '.' off, 'o' note (AC on), 'O' accent, 'f' flam.
 char kit_value_glyph(uint8_t value);
 // One glyph per step: '.', 'o', 'O', 'f'; ' ' beyond length; NUL-terminated.
-void kit_lane_glyphs(const uint32_t steps[STEPS_PER_PATTERN], uint8_t lane, uint8_t length,
-                     char out[STEPS_PER_PATTERN + 1]);
+void kit_lane_glyphs(const uint32_t steps[STEPS_PER_BAR], uint8_t lane, uint8_t length,
+                     char out[STEPS_PER_BAR + 1]);
 
 // Order the voices play inside one kit step (voice indices).
 extern const uint8_t kit_voice_order[KIT_VOICES];

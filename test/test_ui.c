@@ -667,7 +667,7 @@ static void test_play_pressed_during_panic_does_not_fire_after_it(void) {
 // first eight tracks; the song after the records is empty.
 static void write_old_save(void) {
     typedef struct {
-        step_t steps[8][STEPS_PER_PATTERN];
+        struct { uint8_t note, velocity, flags; } steps[8][16];
         track_config_t tracks[8];
         uint8_t length, track_length[8], swing;
         char name[9];
@@ -915,7 +915,7 @@ static void test_session_oled_renders(void) {
     memcpy(rendered, ssd1309_get_framebuffer(), sizeof(rendered));
     display_clear();
     display_draw_session_view(0, 0, PLAY_MODE_PATTERN, 0, 0, 16, DEFAULT_BPM,
-                              LAUNCH_QUANT_TRACK_LOOP, 0xFF, NULL, NULL, STEPS_PER_PATTERN);
+                              LAUNCH_QUANT_TRACK_LOOP, 0xFF, NULL, NULL, STEPS_PER_BAR);
     CHECK(memcmp(rendered, ssd1309_get_framebuffer(), sizeof(rendered)) == 0);
     // Track 1 moved to A2 (stopped: at once), then playing at global step 5.
     panel(PANEL_PAD, 1, 1);
@@ -928,7 +928,7 @@ static void test_session_oled_renders(void) {
     memcpy(rendered, ssd1309_get_framebuffer(), sizeof(rendered));
     display_clear();
     display_draw_session_view(0, 0xFF, PLAY_MODE_PATTERN, 1, 1, 7, DEFAULT_BPM,
-                              LAUNCH_QUANT_TRACK_LOOP, 5, NULL, NULL, STEPS_PER_PATTERN);
+                              LAUNCH_QUANT_TRACK_LOOP, 5, NULL, NULL, STEPS_PER_BAR);
     CHECK(memcmp(rendered, ssd1309_get_framebuffer(), sizeof(rendered)) == 0);
 }
 
@@ -2507,7 +2507,7 @@ static void tap_step(uint8_t index) {
 static void test_kit_step_cycles_on_release(void) {
     make_kit(1);
     focus_lane(1, 0, LANE_SD);
-    step_t steps_before[STEPS_PER_PATTERN];
+    step_t steps_before[STEPS_PER_BAR];
     memcpy(steps_before, g_seq.patterns[0].steps[1], sizeof(steps_before));
     const uint8_t expected[3] = {KIT_NOTE, KIT_ACCENT, KIT_OFF};
     uint8_t value = KIT_OFF;
@@ -2564,8 +2564,8 @@ static void test_kit_step_beyond_length_does_nothing(void) {
 static void test_held_step_stays_on_its_lane(void) {
     make_kit(1);
     focus_lane(1, 0, LANE_SD);
-    uint32_t words[STEPS_PER_PATTERN];
-    step_t steps_before[STEPS_PER_PATTERN];
+    uint32_t words[STEPS_PER_BAR];
+    step_t steps_before[STEPS_PER_BAR];
     memcpy(words, g_seq.patterns[0].kit_steps[1], sizeof(words));
     memcpy(steps_before, g_seq.patterns[0].steps[1], sizeof(steps_before));
     press_step(2);                                      // made on SD
@@ -2628,7 +2628,7 @@ static void test_pattern_view_on_kit_edits_lane(void) {
     focus_lane(1, 0, LANE_SD);
     press_encoder(0, BTN_PRESS);
     CHECK(ui.mode == UI_PATTERN_VIEW && ui.selected_track == 1);
-    step_t steps_before[STEPS_PER_PATTERN];
+    step_t steps_before[STEPS_PER_BAR];
     memcpy(steps_before, g_seq.patterns[0].steps[1], sizeof(steps_before));
     press_step(4);
     CHECK(lane_at(0, 1, LANE_SD, 4) == KIT_OFF);        // acts on release
@@ -2731,7 +2731,7 @@ static void test_mixed_type_track_uses_cell_type(void) {
 static bool kit_steps_untouched(void) {
     for (uint8_t p = 0; p < MAX_PATTERNS; p++) {
         for (uint8_t t = 0; t < KIT_TRACK_SLOTS; t++) {
-            for (uint8_t s = 0; s < STEPS_PER_PATTERN; s++) {
+            for (uint8_t s = 0; s < STEPS_PER_BAR; s++) {
                 if (g_seq.patterns[p].kit_steps[t][s]) return false;
             }
         }
@@ -2775,7 +2775,7 @@ static void test_long_press_on_kit_lane_opens_kit_editor(void) {
     pattern_set_track_length(&g_seq.patterns[0], 1, 8);
     sequencer_refresh_track_playback(1, 0);
     focus_lane(1, 0, LANE_SD);
-    step_t steps_before[STEPS_PER_PATTERN];
+    step_t steps_before[STEPS_PER_BAR];
     memcpy(steps_before, g_seq.patterns[0].steps[1], sizeof(steps_before));
     press_step(5);
     long_step(5);
@@ -3037,7 +3037,7 @@ static void test_render_kit_session_screen(void) {
     pulses(PULSES_PER_STEP + 1);
     CHECK(g_seq.transport.current_track_step[1] == 1);
     render_frame(sd);
-    pulses(STEPS_PER_PATTERN * PULSES_PER_STEP);
+    pulses(STEPS_PER_BAR * PULSES_PER_STEP);
     CHECK(g_seq.transport.current_track_step[1] == 2);
     render_frame(ch);
     CHECK(frames_differ(sd, ch));
@@ -4917,7 +4917,7 @@ static void test_play_arms_in_ext_and_save_waits(void) {
 
 // ─── Quantised MUTE and mute groups ────────────────────────────
 
-#define BAR_PULSES (STEPS_PER_PATTERN * PULSES_PER_STEP)
+#define BAR_PULSES (STEPS_PER_BAR * PULSES_PER_STEP)
 
 static void mute_down(uint8_t track) {
     push_panel_event(PANEL_MUTE, track, 0, true);

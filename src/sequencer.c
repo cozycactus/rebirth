@@ -59,9 +59,9 @@ typedef struct {
     uint8_t kind;                    // PREPARED_EVENTS or PREPARED_KIT
     uint8_t length;                  // shared, outside the union
     union {
-        prepared_track_event_t step[STEPS_PER_PATTERN];
+        prepared_track_event_t step[STEPS_PER_BAR];
         struct {
-            uint32_t lanes[STEPS_PER_PATTERN]; // zero at and beyond the length, and muted
+            uint32_t lanes[STEPS_PER_BAR]; // zero at and beyond the length, and muted
             uint8_t note[KIT_VOICES];
             uint8_t vel[3];          // normal, accent, max
             uint8_t channel, gate_pulses, flam_pulses;
@@ -226,7 +226,7 @@ static void jitter_record_exit(uint32_t start_us) {
 
 static inline uint8_t clamp_pattern_steps(uint8_t steps) {
     if (steps < 1) return 1;
-    if (steps > STEPS_PER_PATTERN) return STEPS_PER_PATTERN;
+    if (steps > STEPS_PER_BAR) return STEPS_PER_BAR;
     return steps;
 }
 
@@ -235,9 +235,9 @@ typedef struct {
     uint8_t length;
     bool is_kit;
     union {
-        step_t steps[STEPS_PER_PATTERN];
+        step_t steps[STEPS_PER_BAR];
         struct {
-            uint32_t words[STEPS_PER_PATTERN];
+            uint32_t words[STEPS_PER_BAR];
             kit_config_t kit;
         };
     };
@@ -264,7 +264,7 @@ static bool prepare_row(prepared_track_pattern_t *dst, const track_snapshot_t *r
 
     if (row->is_kit) {
         dst->kind = PREPARED_KIT;
-        for (uint8_t step = 0; step < STEPS_PER_PATTERN; step++) {
+        for (uint8_t step = 0; step < STEPS_PER_BAR; step++) {
             dst->kit.lanes[step] = (tc->muted || step >= dst->length) ? 0 : row->words[step];
         }
         // Masked here so the ISR builds its release bytes from them as they are.
@@ -285,7 +285,7 @@ static bool prepare_row(prepared_track_pattern_t *dst, const track_snapshot_t *r
         if (row->steps[step].flags & STEP_FLAG_ACTIVE) has_clip = true;
     }
 
-    for (uint8_t step = 0; step < STEPS_PER_PATTERN; step++) {
+    for (uint8_t step = 0; step < STEPS_PER_BAR; step++) {
         const step_t *src_step = &row->steps[step];
         prepared_track_event_t *dst_event = &dst->step[step];
 
@@ -473,7 +473,7 @@ static void kit_release_all(void) {
 // arms its second hit, one level up, `flam_pulses` later; the step's note-off then
 // waits for the second hit's gate, up to the step boundary. In RAM.
 static void __not_in_flash_func(play_kit_step)(uint8_t track, const prepared_track_pattern_t *row,
-                                               uint8_t step) {
+                                               uint16_t step) {
     kit_release(track);              // leftovers only: the countdown ends by now
     uint32_t word = row->kit.lanes[step];
     if (!(word & 0x00FFFFFCu)) return;  // no voice lane set
@@ -832,7 +832,7 @@ static void __time_critical_func(run_pulse)(void) {
     if (is_step_boundary) {
         if (t->mode == PLAY_MODE_SONG &&
             t->pulse_count > 0 &&
-            (global_step_count % STEPS_PER_PATTERN) == 0) {
+            (global_step_count % STEPS_PER_BAR) == 0) {
             track_mask_t changed_mask = advance_song_position();
             if (t->state != TRANSPORT_PLAYING) return;
             for (uint8_t tr = 0; tr < NUM_TRACKS; tr++) {
@@ -844,7 +844,7 @@ static void __time_critical_func(run_pulse)(void) {
             global_step_count = 0;
         }
 
-        t->current_step = (uint8_t)(global_step_count % STEPS_PER_PATTERN);
+        t->current_step = (uint8_t)(global_step_count % STEPS_PER_BAR);
         t->step_triggered = true;
 
         // ── Phase 1: Collect ── prepare all outputs without sending
@@ -867,7 +867,7 @@ static void __time_critical_func(run_pulse)(void) {
                         track_len = clamp_pattern_steps(prepared->track[tr].length);
                         t->track_step_count[tr] = (quant == LAUNCH_QUANT_TRACK_LOOP)
                             ? 0u
-                            : (global_step_count % STEPS_PER_PATTERN) % track_len;
+                            : (global_step_count % STEPS_PER_BAR) % track_len;
                     }
                 }
             }
@@ -875,7 +875,7 @@ static void __time_critical_func(run_pulse)(void) {
                 t->track_step_count[tr] = 0;
             }
 
-            uint8_t track_step = (uint8_t)t->track_step_count[tr];
+            uint16_t track_step = (uint16_t)t->track_step_count[tr];
             t->current_track_step[tr] = track_step;
             const prepared_track_pattern_t *row = &prepared->track[tr];
             if (row->kind == PREPARED_KIT) {
@@ -966,8 +966,8 @@ static uint8_t track_length_at(uint8_t location, uint8_t track) {
 // One short seq_lock section per entry passed.
 static void locate_song(uint16_t spp) {
     transport_t *t = (transport_t *)&g_seq.transport;
-    uint32_t bars = spp / STEPS_PER_PATTERN;
-    uint32_t rem = spp % STEPS_PER_PATTERN;
+    uint32_t bars = spp / STEPS_PER_BAR;
+    uint32_t rem = spp % STEPS_PER_BAR;
     const song_t *s = &g_seq.song;
     uint8_t cur[NUM_TRACKS];
     uint32_t steps[NUM_TRACKS] = {0};
@@ -986,7 +986,7 @@ static void locate_song(uint16_t spp) {
 
     while (bars >= repeats) {
         bars -= repeats;
-        for (uint8_t tr = 0; tr < NUM_TRACKS; tr++) steps[tr] += STEPS_PER_PATTERN * repeats;
+        for (uint8_t tr = 0; tr < NUM_TRACKS; tr++) steps[tr] += STEPS_PER_BAR * repeats;
         // The next entry that plays, wrapping or ending as the song's end mode says.
         lock_state = seq_lock();
         uint16_t length = s->length;
@@ -1025,8 +1025,8 @@ static void locate_song(uint16_t spp) {
     t->song_repeat_count = (uint8_t)(repeats - bars);
     for (uint8_t tr = 0; tr < NUM_TRACKS; tr++) {
         t->current_pattern[tr] = cur[tr];
-        uint32_t played = steps[tr] + STEPS_PER_PATTERN * bars + rem;
-        uint8_t step = (uint8_t)(played % track_length_at(cur[tr], tr));
+        uint32_t played = steps[tr] + STEPS_PER_BAR * bars + rem;
+        uint16_t step = (uint16_t)(played % track_length_at(cur[tr], tr));
         t->track_step_count[tr] = step;
         t->current_track_step[tr] = step;
     }
@@ -1048,13 +1048,13 @@ static void locate_locked(uint16_t spp) {
     }
     uint32_t lock_state = seq_lock();
     for (uint8_t tr = 0; tr < NUM_TRACKS; tr++) {
-        uint8_t step = (uint8_t)(spp % track_length_at(t->current_pattern[tr], tr));
+        uint16_t step = (uint16_t)(spp % track_length_at(t->current_pattern[tr], tr));
         t->track_step_count[tr] = step;
         t->current_track_step[tr] = step;
     }
     seq_unlock(lock_state);
     t->pulse_count = (uint32_t)spp * PULSES_PER_STEP;
-    t->current_step = (uint8_t)(spp % STEPS_PER_PATTERN);
+    t->current_step = (uint8_t)(spp % STEPS_PER_BAR);
 }
 
 // ─── External clock (core 1, playback lock held) ────────────────
@@ -1818,7 +1818,8 @@ void __not_in_flash_func(sequencer_snapshot)(transport_snapshot_t *out) {
     for (uint8_t track = 0; track < NUM_TRACKS; track++) {
         out->current[track] = t->current_pattern[track];
         out->queued[track] = t->queued_pattern[track];
-        out->track_step[track] = t->current_track_step[track];
+        out->track_step[track] = t->state == TRANSPORT_PLAYING ? t->current_track_step[track]
+                                                                : STEP_NONE;
         uint8_t pattern = t->current_pattern[track];
         if (pattern < MAX_PATTERNS && g_seq.patterns[pattern].tracks[track].muted) {
             out->stored_mutes |= TRACK_BIT(track);

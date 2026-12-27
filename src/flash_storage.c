@@ -49,23 +49,36 @@
 #define KIT_BYTES       (sizeof(kit_config_t) * NUM_TRACKS)
 #define KIT_SIZE        PAGE_ROUND(KIT_BYTES)
 
-// On-flash records from the eight-track firmware, including its ABI padding.
+// On-flash records of earlier formats, frozen: nothing here follows the live
+// types. Their enums keep the size the ABI that wrote them gives an enum: one
+// byte on the device (-fshort-enums), four on the host and in the simulator.
 typedef struct {
-    step_t steps[OLD_TRACKS][STEPS_PER_PATTERN];
-    track_config_t tracks[OLD_TRACKS];
+    uint8_t note, velocity, flags;
+} step_v3_t;
+typedef struct {
+    track_type_t  type;
+    uint8_t       midi_channel, drum_note;
+    output_mode_t output_mode;
+    uint8_t       cv_channel, gate_length_pct;
+    bool          muted;
+} track_config_v7_t;
+#define OLD_STEPS 16                    // steps of a clip in formats 4-8
+
+// The eight-track firmware's, including its ABI padding.
+typedef struct {
+    step_v3_t steps[OLD_TRACKS][OLD_STEPS];
+    track_config_v7_t tracks[OLD_TRACKS];
     uint8_t length, track_length[OLD_TRACKS], swing;
     char name[9];
 } pattern_v5_t;
 typedef struct {
-    step_t steps[OLD_TRACKS][STEPS_PER_PATTERN];
-    track_config_t tracks[OLD_TRACKS];
+    step_v3_t steps[OLD_TRACKS][OLD_STEPS];
+    track_config_v7_t tracks[OLD_TRACKS];
     uint8_t length, track_length[OLD_TRACKS], swing;
     char name[9];
-    uint32_t kit_steps[OLD_TRACKS][STEPS_PER_PATTERN];
+    uint32_t kit_steps[OLD_TRACKS][OLD_STEPS];
 } pattern_v6_t;
 // The song records of formats 4-7 held 256 rows, whatever the live song holds.
-// Each keeps the enum of the ABI that wrote it: one byte on the device
-// (-fshort-enums), four on the host and in the simulator.
 #define OLD_SONG_ENTRIES 256
 typedef struct {
     struct { uint8_t pattern_index[OLD_TRACKS], repeats; } entries[OLD_SONG_ENTRIES];
@@ -83,6 +96,22 @@ typedef struct {
     song_end_mode_t end_mode;
     char name[9];
 } song_v7_t;
+// Format 8: 384 rows of 68 bytes.
+#define V8_SONG_ENTRIES 384
+typedef struct {
+    struct { uint8_t pattern_index[NUM_TRACKS], repeats, _pad[3]; } entries[V8_SONG_ENTRIES];
+    uint16_t length;
+    song_end_mode_t end_mode;
+    char name[9];
+} song_v8_t;
+// The locations of formats 7 and 8.
+typedef struct {
+    step_v3_t         steps[NUM_TRACKS][OLD_STEPS];
+    track_config_v7_t tracks[NUM_TRACKS];
+    uint8_t           length, track_length[NUM_TRACKS], swing;
+    char              name[9];
+    uint32_t          kit_steps[KIT_TRACK_SLOTS][OLD_STEPS];
+} pattern_v7_t;
 
 #define SHORT_ENUMS (sizeof(song_end_mode_t) == 1)
 _Static_assert(sizeof(old_song_t) == (SHORT_ENUMS ? 2316 : 2324), "legacy song ABI");
@@ -96,10 +125,18 @@ _Static_assert(sizeof(song_v7_t) == (SHORT_ENUMS ? 16652 : 16660), "v7 song ABI"
 _Static_assert(offsetof(song_v7_t, length) == 16640, "v7 song ABI");
 _Static_assert(offsetof(song_v7_t, end_mode) == (SHORT_ENUMS ? 16642 : 16644), "v7 song ABI");
 _Static_assert(offsetof(song_v7_t, name) == (SHORT_ENUMS ? 16643 : 16648), "v7 song ABI");
+_Static_assert(sizeof(step_v3_t) == 3, "legacy step");
+_Static_assert(sizeof(track_config_v7_t) == (SHORT_ENUMS ? 7 : 16), "legacy track settings");
+_Static_assert(offsetof(track_config_v7_t, muted) == (SHORT_ENUMS ? 6 : 14), "legacy track settings");
 #if defined(__arm__)
-_Static_assert(sizeof(pattern_v5_t) == 459 && sizeof(pattern_v6_t) == 972, "legacy pattern ABI");
+_Static_assert(SHORT_ENUMS, "the device's saves have one-byte enums");
 #endif
-// Format 8: 384 rows of 68 bytes.
+_Static_assert(!SHORT_ENUMS || sizeof(pattern_v5_t) == 459, "legacy pattern ABI");
+_Static_assert(!SHORT_ENUMS || sizeof(pattern_v6_t) == 972, "legacy pattern ABI");
+_Static_assert(sizeof(pattern_v7_t) == (SHORT_ENUMS ? 4108 : 4684), "v7 pattern ABI");
+_Static_assert(sizeof(song_v8_t) == (SHORT_ENUMS ? 26124 : 26132), "v8 song ABI");
+// This firmware still writes format 8 from the live types.
+_Static_assert(sizeof(pattern_t) == sizeof(pattern_v7_t), "v8 pattern ABI");
 _Static_assert(sizeof(song_t) == (SHORT_ENUMS ? 26124 : 26132), "v8 song ABI");
 _Static_assert(offsetof(song_t, length) == 26112, "v8 song ABI");
 _Static_assert(offsetof(song_t, end_mode) == (SHORT_ENUMS ? 26114 : 26116), "v8 song ABI");
@@ -224,49 +261,49 @@ static bool song_v7_valid(const song_v7_t *song) {
     return true;
 }
 
-static bool pattern_core_valid(const step_t steps[][STEPS_PER_PATTERN], const track_config_t *tracks,
+static bool pattern_core_valid(const step_v3_t steps[][OLD_STEPS], const track_config_v7_t *tracks,
                                const uint8_t *lengths, uint8_t count, uint8_t length,
                                uint8_t swing, const char name[9], bool allow_kit) {
-    if (!length || length > STEPS_PER_PATTERN || swing > 99 || name[8]) return false;
+    if (!length || length > OLD_STEPS || swing > 99 || name[8]) return false;
     for (uint8_t track = 0; track < count; track++) {
-        const track_config_t *tc = &tracks[track];
+        const track_config_v7_t *tc = &tracks[track];
         uint8_t mute;
         memcpy(&mute, &tc->muted, sizeof(mute));
         bool type_ok = tc->type == TRACK_TYPE_SYNTH || tc->type == TRACK_TYPE_DRUM ||
                        (allow_kit && track < KIT_TRACK_SLOTS && tc->type == TRACK_TYPE_KIT);
-        if (mute > 1 || lengths[track] > STEPS_PER_PATTERN || !type_ok ||
+        if (mute > 1 || lengths[track] > OLD_STEPS || !type_ok ||
             tc->midi_channel > 15 || tc->drum_note > 127 ||
             tc->output_mode < OUTPUT_MIDI_ONLY || tc->output_mode > OUTPUT_BOTH ||
             tc->cv_channel >= NUM_CV_CHANNELS ||
             tc->gate_length_pct < 10 || tc->gate_length_pct > 100) return false;
-        for (uint8_t step = 0; step < STEPS_PER_PATTERN; step++) {
-            const step_t *s = &steps[track][step];
+        for (uint8_t step = 0; step < OLD_STEPS; step++) {
+            const step_v3_t *s = &steps[track][step];
             if (s->note > 127 || s->velocity > 127 || (s->flags & 0xF0u)) return false;
         }
     }
     return true;
 }
 
-static bool patterns_and_kits_valid(const pattern_t *patterns, const kit_config_t *kits) {
+static bool patterns_and_kits_valid(const pattern_v7_t *patterns, const kit_config_t *kits) {
     for (uint8_t pattern = 0; pattern < MAX_PATTERNS; pattern++) {
-        const pattern_t *p = &patterns[pattern];
+        const pattern_v7_t *p = &patterns[pattern];
         if (!pattern_core_valid(p->steps, p->tracks, p->track_length, NUM_TRACKS,
                                 p->length, p->swing, p->name, true)) return false;
         for (uint8_t track = 0; track < KIT_TRACK_SLOTS; track++) {
-            for (uint8_t step = 0; step < STEPS_PER_PATTERN; step++) {
+            for (uint8_t step = 0; step < OLD_STEPS; step++) {
                 uint32_t word = p->kit_steps[track][step];
                 if ((word >> 24) != 0 || (word & 3u) > 1u) return false;
             }
         }
     }
-    if (__builtin_popcountll(kit_track_mask(patterns, MAX_PATTERNS)) > MAX_KIT_TRACKS) return false;
+    if (__builtin_popcountll(kit_track_mask((const pattern_t *)patterns, MAX_PATTERNS)) > MAX_KIT_TRACKS) return false;
     for (uint8_t track = 0; track < NUM_TRACKS; track++) {
         if (!kit_config_valid(&kits[track])) return false;
     }
     return true;
 }
 
-static bool payload_valid(const pattern_t *patterns, const song_t *song,
+static bool payload_valid(const pattern_v7_t *patterns, const song_t *song,
                           const kit_config_t *kits) {
     return song_valid(song) && patterns_and_kits_valid(patterns, kits);
 }
@@ -293,7 +330,7 @@ static bool old_image_valid(const uint8_t *base) {
             const pattern_v6_t *v6 = (const pattern_v6_t *)record;
             for (unsigned t = 0; t < OLD_TRACKS; t++) {
                 if (p.tracks[t].type == TRACK_TYPE_KIT) kits |= 1u << t;
-                for (unsigned j = 0; j < STEPS_PER_PATTERN; j++) {
+                for (unsigned j = 0; j < OLD_STEPS; j++) {
                     uint32_t word = v6->kit_steps[t][j];
                     if (word >> 24 || (word & 3u) > 1u) return false;
                 }
@@ -316,7 +353,7 @@ static bool v8_image_valid(void) {
     const uint8_t *base = (const uint8_t *)(XIP_BASE + STORE_OFFSET);
     const store_header_t *h = (const store_header_t *)base;
     if (h->magic != MAGIC || h->version != VERSION) return false;
-    const pattern_t *patterns = (const pattern_t *)(base + PAT_OFFSET);
+    const pattern_v7_t *patterns = (const pattern_v7_t *)(base + PAT_OFFSET);
     const song_t *song = (const song_t *)(base + SONG_OFFSET);
     const kit_config_t *kits = (const kit_config_t *)(base + KIT_OFFSET);
     return payload_valid(patterns, song, kits) &&
@@ -328,7 +365,7 @@ static bool v7_image_valid(void) {
     const uint8_t *base = (const uint8_t *)(XIP_BASE + STORE_OFFSET);
     const store_header_t *h = (const store_header_t *)base;
     if (h->magic != MAGIC || h->version != V7_VERSION) return false;
-    const pattern_t *patterns = (const pattern_t *)(base + PAT_OFFSET);
+    const pattern_v7_t *patterns = (const pattern_v7_t *)(base + PAT_OFFSET);
     const song_v7_t *song = (const song_v7_t *)(base + SONG_OFFSET);
     const kit_config_t *kits = (const kit_config_t *)(base + V7_KIT_OFFSET);
     return song_v7_valid(song) && patterns_and_kits_valid(patterns, kits) &&
@@ -359,7 +396,7 @@ bool flash_storage_is_valid(void) {
 static bool save_stopped(void) {
     if (g_seq.transport.state != TRANSPORT_STOPPED) return false;
 #ifndef MOCK_HARDWARE
-    if (!payload_valid(g_seq.patterns, &g_seq.song, g_seq.kit_config)) return false;
+    if (!payload_valid((const pattern_v7_t *)g_seq.patterns, &g_seq.song, g_seq.kit_config)) return false;
     song_canonicalise(&g_seq.song);
     // Build the 256-byte header page
     static store_header_t hdr;

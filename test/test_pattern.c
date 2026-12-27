@@ -86,9 +86,9 @@ TEST(test_pattern_init_tracks) {
 
     /* Swing defaults to 50 (straight) */
     ASSERT_EQ(p.swing, 50);
-    ASSERT_EQ(p.length, STEPS_PER_PATTERN);
+    ASSERT_EQ(p.length, STEPS_PER_BAR);
     for (int t = 0; t < NUM_TRACKS; t++) {
-        ASSERT_EQ(pattern_get_track_length(&p, t), STEPS_PER_PATTERN);
+        ASSERT_EQ(pattern_get_track_length(&p, t), STEPS_PER_BAR);
     }
 }
 
@@ -99,7 +99,7 @@ TEST(test_pattern_init_steps_zeroed) {
     pattern_init(&p, 0);
 
     for (int t = 0; t < NUM_TRACKS; t++) {
-        for (int s = 0; s < STEPS_PER_PATTERN; s++) {
+        for (int s = 0; s < STEPS_PER_BAR; s++) {
             ASSERT_EQ(p.steps[t][s].note, 0);
             ASSERT_EQ(p.steps[t][s].velocity, 0);
             ASSERT_EQ(p.steps[t][s].flags, 0);
@@ -163,11 +163,11 @@ TEST(test_set_step_bounds_check) {
     /* Out-of-bounds track — should be a no-op */
     pattern_set_step(&p, NUM_TRACKS, 0, 60, 100, STEP_FLAG_ACTIVE);
     /* Out-of-bounds step */
-    pattern_set_step(&p, 0, STEPS_PER_PATTERN, 60, 100, STEP_FLAG_ACTIVE);
+    pattern_set_step(&p, 0, STEPS_PER_BAR, 60, 100, STEP_FLAG_ACTIVE);
 
     /* Verify nothing changed (all steps still zero) */
     for (int t = 0; t < NUM_TRACKS; t++) {
-        for (int s = 0; s < STEPS_PER_PATTERN; s++) {
+        for (int s = 0; s < STEPS_PER_BAR; s++) {
             ASSERT_EQ(p.steps[t][s].flags, 0);
         }
     }
@@ -195,7 +195,7 @@ TEST(test_clear_step_bounds) {
 
     /* Out-of-bounds clear should be no-op */
     pattern_clear_step(&p, NUM_TRACKS, 0);
-    pattern_clear_step(&p, 0, STEPS_PER_PATTERN);
+    pattern_clear_step(&p, 0, STEPS_PER_BAR);
 
     /* Original step untouched */
     ASSERT_EQ(p.steps[0][0].note, 60);
@@ -264,10 +264,10 @@ TEST(test_toggle_step_bounds) {
 
     /* Out-of-bounds toggle should be no-op */
     pattern_toggle_step(&p, NUM_TRACKS, 0);
-    pattern_toggle_step(&p, 0, STEPS_PER_PATTERN);
+    pattern_toggle_step(&p, 0, STEPS_PER_BAR);
 
     for (int t = 0; t < NUM_TRACKS; t++) {
-        for (int s = 0; s < STEPS_PER_PATTERN; s++) {
+        for (int s = 0; s < STEPS_PER_BAR; s++) {
             ASSERT_EQ(p.steps[t][s].flags, 0);
         }
     }
@@ -323,7 +323,7 @@ TEST(test_track_length_per_track) {
 
     ASSERT_EQ(pattern_get_track_length(&p, 0), 7);
     ASSERT_EQ(pattern_get_track_length(&p, 1), 13);
-    ASSERT_EQ(pattern_get_track_length(&p, 2), STEPS_PER_PATTERN);
+    ASSERT_EQ(pattern_get_track_length(&p, 2), STEPS_PER_BAR);
 }
 
 TEST(test_track_length_clamps) {
@@ -334,7 +334,7 @@ TEST(test_track_length_clamps) {
     ASSERT_EQ(pattern_get_track_length(&p, 0), 1);
 
     pattern_set_track_length(&p, 0, 99);
-    ASSERT_EQ(pattern_get_track_length(&p, 0), STEPS_PER_PATTERN);
+    ASSERT_EQ(pattern_get_track_length(&p, 0), STEPS_PER_BAR);
 }
 
 TEST(test_track_length_does_not_change_other_tracks_fallback) {

@@ -102,10 +102,10 @@ void display_draw_bpm(const char *prefix, float bpm) {
 #define CELL_PITCH  8
 
 static void draw_step_grid(const pattern_t *p, uint8_t track,
-                           uint8_t play_step, int8_t selected_step) {
+                           uint16_t play_step, uint16_t selected_step) {
     uint8_t length = pattern_get_track_length(p, track);
 
-    for (int s = 0; s < STEPS_PER_PATTERN; s++) {
+    for (int s = 0; s < STEPS_PER_BAR; s++) {
         uint8_t x = s * CELL_PITCH;
         const step_t *st = &p->steps[track][s];
         bool active = (st->flags & STEP_FLAG_ACTIVE) != 0;
@@ -170,7 +170,7 @@ static void draw_step_grid(const pattern_t *p, uint8_t track,
     }
 
     // Pattern-length marker: vertical divider after last active step
-    if (length < STEPS_PER_PATTERN) {
+    if (length < STEPS_PER_BAR) {
         uint8_t x = length * CELL_PITCH - 1;
         ssd1309_draw_vline(x, GRID_Y - 1, GRID_Y + GRID_H + 2, true);
     }
@@ -208,12 +208,12 @@ static void draw_kit_glyph(uint8_t x, uint8_t y, uint8_t h, char glyph) {
 }
 
 // The 16 glyphs of `strip` (kit_lane_glyphs) in rows y..y+h-1, the playhead's
-// bar below them (playhead >= STEPS_PER_PATTERN: none).
-static void draw_kit_strip(uint8_t y, uint8_t h, const char *strip, uint8_t playhead) {
-    for (uint8_t s = 0; s < STEPS_PER_PATTERN && strip[s]; s++) {
+// bar below them (STEP_NONE: none).
+static void draw_kit_strip(uint8_t y, uint8_t h, const char *strip, uint16_t playhead) {
+    for (uint8_t s = 0; s < STEPS_PER_BAR && strip[s]; s++) {
         draw_kit_glyph((uint8_t)(s * CELL_PITCH), y, h, strip[s]);
     }
-    if (playhead < STEPS_PER_PATTERN) {
+    if (playhead < STEPS_PER_BAR) {
         ssd1309_fill_rect((uint8_t)(playhead * CELL_PITCH), y + h + KIT_PLAYHEAD_GAP,
                           CELL_W, KIT_PLAYHEAD_H, true);
     }
@@ -252,9 +252,9 @@ const char *display_launch_quant_name(launch_quant_t quant) {
 }
 
 void display_draw_session_view(uint8_t bank, uint8_t common_row, play_mode_t mode,
-                               uint8_t focus_track, uint8_t focus_location, uint8_t focus_length,
+                               uint8_t focus_track, uint8_t focus_location, uint16_t focus_length,
                                float bpm, launch_quant_t quant, uint8_t bar_step,
-                               const char *kit_lane, const char *kit_strip, uint8_t kit_playhead) {
+                               const char *kit_lane, const char *kit_strip, uint16_t kit_playhead) {
     if (bank >= PATTERN_BANKS) bank = 0;
     if (focus_track >= NUM_TRACKS) focus_track = 0;
     if (focus_location >= MAX_PATTERNS) focus_location = 0;
@@ -301,7 +301,7 @@ void display_draw_session_view(uint8_t bank, uint8_t common_row, play_mode_t mod
         bar_y = KIT_BAR_Y;
         bar_h = KIT_BAR_H;
     }
-    for (uint8_t s = 0; s < STEPS_PER_PATTERN; s++) {
+    for (uint8_t s = 0; s < STEPS_PER_BAR; s++) {
         uint8_t x = (uint8_t)(s * CELL_PITCH);
         if (s == bar_step) {
             ssd1309_fill_rect(x, bar_y, CELL_W, bar_h, true);
@@ -397,10 +397,10 @@ static bool roll_step_on(const pattern_t *p, uint8_t track, int s, uint8_t lengt
 // The lowest note of the window: a pure function of the clip and the held
 // step, so it needs no state between frames.
 static int roll_window_base(const pattern_t *p, uint8_t track, uint8_t length,
-                            int8_t held_step) {
+                            uint16_t held_step) {
     int lo = 127, hi = 0;
     bool any = false;
-    for (int s = 0; s < STEPS_PER_PATTERN; s++) {
+    for (int s = 0; s < STEPS_PER_BAR; s++) {
         if (!roll_step_on(p, track, s, length)) continue;
         int note = p->steps[track][s].note;
         if (note < lo) lo = note;
@@ -412,7 +412,7 @@ static int roll_window_base(const pattern_t *p, uint8_t track, uint8_t length,
     int span = hi - lo;
     int b = span <= ROLL_SEMITONES - 1 ? lo - (ROLL_SEMITONES - 1 - span) / 2 : lo;
     // A step being edited must never leave the window.
-    if (held_step >= 0 && roll_step_on(p, track, held_step, length)) {
+    if (roll_step_on(p, track, held_step, length)) {
         int h = p->steps[track][held_step].note;
         b = roll_clamp(b, h - (ROLL_SEMITONES - 1), h);
     }
@@ -426,21 +426,21 @@ static int roll_column(int note, int base) {
     return ROLL_X0 + 4 * (note - base);
 }
 
-static void draw_piano_roll(const pattern_t *p, uint8_t track, uint8_t play_step,
-                            int8_t held_step) {
+static void draw_piano_roll(const pattern_t *p, uint8_t track, uint16_t play_step,
+                            uint16_t held_step) {
     uint8_t length = pattern_get_track_length(p, track);
-    if (length > STEPS_PER_PATTERN) length = STEPS_PER_PATTERN;
+    if (length > STEPS_PER_BAR) length = STEPS_PER_BAR;
     int base = roll_window_base(p, track, length, held_step);
-    bool held = held_step >= 0 && held_step < STEPS_PER_PATTERN;
+    bool held = held_step < STEPS_PER_BAR;
 
     // Beat lines first, so that notes draw over them.
-    for (int s = 3; s < STEPS_PER_PATTERN - 1; s += 4) {
+    for (int s = 3; s < STEPS_PER_BAR - 1; s += 4) {
         for (int n = 0; n < ROLL_SEMITONES; n++) {
             roll_set(ROLL_X0 + 4 * n + 3, s * ROLL_STEP_H + 3, true);
         }
     }
 
-    for (int s = 0; s < STEPS_PER_PATTERN; s++) {
+    for (int s = 0; s < STEPS_PER_BAR; s++) {
         int y = s * ROLL_STEP_H;
         if (s >= length) {
             // Dotted line: the step is outside the clip, and its notes stay hidden.
@@ -528,7 +528,7 @@ static void draw_piano_roll(const pattern_t *p, uint8_t track, uint8_t play_step
     }
 }
 
-void display_draw_pattern_view(const pattern_t *p, uint8_t track, uint8_t step, int8_t held_step) {
+void display_draw_pattern_view(const pattern_t *p, uint8_t track, uint16_t step, uint16_t held_step) {
     if (p->tracks[track].type == TRACK_TYPE_SYNTH) {
         draw_piano_roll(p, track, step, held_step);
         return;
@@ -554,7 +554,7 @@ void display_draw_pattern_view(const pattern_t *p, uint8_t track, uint8_t step, 
         case OUTPUT_BOTH:       out_str = "M+C"; break;
         default:                out_str = "MIDI"; break;
     }
-    bool held = held_step >= 0 && held_step < STEPS_PER_PATTERN;
+    bool held = held_step < STEPS_PER_BAR;
     if (held) {
         // Values of the step held for editing replace the track info
         const step_t *st = &p->steps[track][held_step];
@@ -568,7 +568,7 @@ void display_draw_pattern_view(const pattern_t *p, uint8_t track, uint8_t step, 
     ssd1309_draw_string(0, 10, info, false);
 
     // ── Step grid ──
-    draw_step_grid(p, track, step, held ? held_step : -1);  // -1 = no selected step
+    draw_step_grid(p, track, step, held_step);
 
     draw_mutes_and_queue(track);
 }
@@ -582,7 +582,7 @@ void display_draw_pattern_view(const pattern_t *p, uint8_t track, uint8_t step, 
 //   Line 5+ (y=44): Mute status, queue
 
 void display_draw_kit_lane_view(uint8_t track, uint8_t location, const char *lane,
-                                const char *strip, uint8_t playhead) {
+                                const char *strip, uint16_t playhead) {
     if (track >= NUM_TRACKS) track = 0;
     if (location >= MAX_PATTERNS) location = 0;
     const pattern_t *p = &g_seq.patterns[location];
@@ -609,7 +609,7 @@ void display_draw_kit_lane_view(uint8_t track, uint8_t location, const char *lan
 
 // ─── Step Edit View ────────────────────────────────────────────
 
-void display_draw_step_edit(const pattern_t *p, uint8_t track, uint8_t step) {
+void display_draw_step_edit(const pattern_t *p, uint8_t track, uint16_t step) {
     const step_t *st = &p->steps[track][step];
 
     // Header
@@ -669,7 +669,7 @@ void display_draw_step_edit(const pattern_t *p, uint8_t track, uint8_t step) {
 #define KIT_EDIT_BOX_X      18
 #define KIT_EDIT_BOX_H      9
 
-void display_draw_kit_step_edit(uint8_t track, uint8_t step, uint32_t word, uint8_t cursor_lane) {
+void display_draw_kit_step_edit(uint8_t track, uint16_t step, uint32_t word, uint8_t cursor_lane) {
     static const char *const value_names[4] = {"OFF", "NOTE", "ACCENT", "FLAM"};
     if (track >= NUM_TRACKS) track = 0;
     if (cursor_lane >= KIT_LANES) cursor_lane = KIT_LANE_AC;
@@ -697,7 +697,7 @@ void display_draw_kit_step_edit(uint8_t track, uint8_t step, uint32_t word, uint
 // ─── Pattern Select View ───────────────────────────────────────
 
 void display_draw_pattern_select(uint8_t pattern,
-                                  uint8_t length,
+                                  uint16_t length,
                                   uint8_t queued_pat,
                                   uint8_t mutes) {
     // Title
