@@ -254,6 +254,8 @@ bool transport_tempo_is_internal(void);
 bool sequencer_storage_begin(void);
 void sequencer_storage_end(void);
 void sequencer_panic(void);
+// After an edit of the cell's steps, length or type: its bit in the clip mask. Playback
+// needs no call, it reads the steps as they are. Takes seq_lock: call with none held.
 void sequencer_refresh_track_playback(uint8_t track, uint8_t pattern_index);
 void sequencer_get_jitter_stats(sequencer_jitter_stats_t *out);
 void sequencer_reset_jitter_stats(void);
@@ -363,13 +365,12 @@ uint64_t sequencer_clip_mask(uint8_t bank);
 // Track mutes (bitmask, instant)
 void seq_set_track_mute(uint8_t track, bool muted);
 // Copies a track's routing into all 32 locations, each keeping its own stored
-// `muted`, then refreshes that track's prepared rows. Returns false, nothing
+// `muted`, then refreshes that track's clip mask bits. Returns false, nothing
 // changed, when `config` makes a third track a kit: its type is KIT, the track is
 // a kit in no location and MAX_KIT_TRACKS other tracks are. Takes seq_lock: call
 // with none held.
 bool seq_set_track_config(uint8_t track, const track_config_t *config);
-// Stores the track's kit settings, clamped to their ranges, then refreshes that
-// track's prepared rows. Takes seq_lock: call with none held.
+// Stores the track's kit settings, clamped to their ranges. Takes seq_lock: call with none held.
 void seq_set_kit_config(uint8_t track, const kit_config_t *config);
 // Bit t set when track t is a kit in any location. Takes seq_lock: call with none
 // held.
@@ -379,8 +380,7 @@ track_mask_t seq_kit_tracks(void);
 // through transport_toggle_mutes() and the selector through
 // transport_toggle_mutes_now(); the host tests still use it. A track that is
 // muted (live, or stored at the location it plays) becomes audible: the live bit
-// and the stored mute of every location are cleared and its prepared rows
-// refreshed. An audible track gets the live mute. A waiting MUTE change is left
+// and the stored mute of every location are cleared. An audible track gets the live mute. A waiting MUTE change is left
 // as it is. Takes seq_lock: call with none held.
 void seq_toggle_track_mute(uint8_t track);
 // The muted tracks, by the rule MUTE uses: bit c set when the live mute is set
@@ -390,8 +390,7 @@ track_mask_t seq_get_track_mutes(void);
 // The same, for a caller that holds seq_lock.
 track_mask_t seq_track_mutes_locked(void);
 // Clears the stored mute of every location for the tracks in `mask`, one location
-// per lock section, then refreshes the prepared rows of each track that had one.
-// Takes seq_lock: call with none held.
+// per lock section. Takes seq_lock: call with none held.
 void seq_clear_stored_mutes(track_mask_t mask);
 
 // midi_out.c

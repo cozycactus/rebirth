@@ -2571,17 +2571,12 @@ static void test_kit_config_clamps_and_refreshes(void) {
     CHECK(g_seq.kit_config[1].vel_normal == 1);
     CHECK(g_seq.kit_config[1].vel_accent == 1);
     CHECK(g_seq.kit_config[1].vel_max == 1);
-    for (uint8_t p = 0; p < MAX_PATTERNS; p++) {
-        CHECK(prepared_patterns[p][1].kit.note[0] == 127);
-        CHECK(prepared_patterns[p][1].kit.flam_pulses == 1);
-    }
     next_step();                            // pulse 24: the next hit
     CHECK(msg_is(last_msg(0), KIT_STATUS, 127, 1));
     CHECK(count_kit(36, 0) == 1);           // the sounding voice ended on its own note
     cfg.flam_pulses = 13;
     seq_set_kit_config(1, &cfg);
     CHECK(g_seq.kit_config[1].flam_pulses == 12);
-    CHECK(prepared_patterns[5][1].kit.flam_pulses == 12);
 }
 
 // ─── Quantised mutes ────────────────────────────────────────────
@@ -3203,6 +3198,63 @@ static void test_init_clears_mute_masks(void) {
     CHECK(g_seq.mute_pending == 0 && g_seq.mute_target == 0);
 }
 
+static void test_gate_formula_matches_division(void) {
+    CHECK(gate_pulses_for(0) == 1);
+    for (unsigned pct = 1; pct <= 255; pct++) {
+        unsigned pulses = pct * PULSES_PER_STEP / 100;
+        CHECK(gate_pulses_for((uint8_t)pct) == (pulses ? pulses : 1));
+    }
+}
+
+// Core 0 shortens track 0's clip inside the boundary pulse, before the shared-lock
+// section number `shorten_in` of the step.
+static unsigned shorten_in, shorten_seen;
+static void shorten_track_0_in_section(spin_lock_t *lock) {
+    if (lock != spin_lock_instance(g_seq.spinlock_num) || !g_seq.transport.step_triggered) return;
+    if (++shorten_seen < shorten_in) return;
+    fake_before_lock = NULL;
+    set_length(0, 0, 4);
+}
+
+// Step 12 is due and the length becomes 4, with a pad waiting or not, in every section
+// of the step: step 12 plays only when it was read whole before the edit.
+static void test_shortened_between_sections_never_plays_hidden_step(void) {
+    for (uint8_t queued = 0; queued < 2; queued++) {
+        for (shorten_in = 1; shorten_in <= 2u + queued; shorten_in++) {
+            reset();
+            for (uint8_t i = 0; i < 16; i++) set_note(0, 0, i, (uint8_t)(60 + i), 0);
+            transport_start();
+            run_to(12 * PULSES_PER_STEP);
+            if (queued) CHECK(transport_queue_track_pattern(0, 1));     // TRACK LOOP
+            g_seq.transport.step_triggered = false;
+            shorten_seen = 0;
+            fake_before_lock = shorten_track_0_in_section;
+            tick();
+            CHECK(fake_before_lock == NULL);
+            const bool read_before = shorten_in > 1u + queued;
+            CHECK(count_note_hits(0, 72) == (read_before ? 1u : 0u));
+            pulses(6 * PULSES_PER_STEP);
+            CHECK(count_note_hits(0, 73) == 0);                         // step 13 is hidden
+            CHECK(g_seq.transport.current_pattern[0] == queued);
+        }
+    }
+}
+
+// Playback reads the stored steps: no refresh is needed for an edit to be heard.
+static void test_edit_heard_next_occurrence(void) {
+    set_length(0, 0, 4);
+    set_note(0, 0, 1, 60, 0);
+    transport_start();
+    run_through_step(1);
+    CHECK(count_note_hits(0, 60) == 1);
+    pattern_set_step(&g_seq.patterns[0], 0, 1, 67, 100, STEP_FLAG_ACTIVE);
+    pattern_set_step(&g_seq.patterns[0], 0, 3, 69, 100, STEP_FLAG_ACTIVE);
+    run_through_step(3);
+    CHECK(count_note_hits(0, 69) == 1 && count_note_hits(0, 67) == 0);
+    run_through_step(5);
+    CHECK(count_note_hits(0, 67) == 1 && count_note_hits(0, 60) == 1);
+}
+
 int main(void) {
     unsigned tests = 0;
     seq_lock_init();
@@ -3218,6 +3270,9 @@ int main(void) {
     RUN(test_independent_track_queues);
     RUN(test_shorten_wraps_without_skipping_start);
     RUN(test_playhead_none_is_ffff);
+    RUN(test_gate_formula_matches_division);
+    RUN(test_shortened_between_sections_never_plays_hidden_step);
+    RUN(test_edit_heard_next_occurrence);
     RUN(test_lengthen_keeps_playhead);
     RUN(test_queued_edit_is_heard_at_switch);
     RUN(test_song_preserves_unchanged_polymeter);

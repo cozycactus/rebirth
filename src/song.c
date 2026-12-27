@@ -239,13 +239,6 @@ void seq_set_track_mute(uint8_t track, bool muted) {
     seq_unlock(lock_state);
 }
 
-// Called with no lock held: each refresh takes seq_lock itself.
-static void refresh_track_rows(uint8_t track) {
-    for (uint8_t p = 0; p < MAX_PATTERNS; p++) {
-        sequencer_refresh_track_playback(track, p);
-    }
-}
-
 track_mask_t seq_kit_tracks(void) {
     track_mask_t mask = 0;
     // One location per lock section, as below.
@@ -269,8 +262,7 @@ bool seq_set_track_config(uint8_t track, const track_config_t *config) {
             if (count >= MAX_KIT_TRACKS) return false;
         }
     }
-    // One location per lock section keeps Core 0's interrupts-off windows short;
-    // Core 1 reads routing only from the prepared rows refreshed below.
+    // One location per lock section keeps Core 0's interrupts-off windows short.
     for (uint8_t p = 0; p < MAX_PATTERNS; p++) {
         uint32_t lock_state = seq_lock();
         // Routing is the track's; the stored mute stays per location.
@@ -279,7 +271,8 @@ bool seq_set_track_config(uint8_t track, const track_config_t *config) {
         g_seq.patterns[p].tracks[track].muted = muted;
         seq_unlock(lock_state);
     }
-    refresh_track_rows(track);
+    // A clip counts by the layer its type plays.
+    for (uint8_t p = 0; p < MAX_PATTERNS; p++) sequencer_refresh_track_playback(track, p);
     return true;
 }
 
@@ -290,24 +283,16 @@ void seq_set_kit_config(uint8_t track, const kit_config_t *config) {
     uint32_t lock_state = seq_lock();
     g_seq.kit_config[track] = clamped;
     seq_unlock(lock_state);
-    refresh_track_rows(track);
 }
 
 void seq_clear_stored_mutes(track_mask_t mask) {
-    track_mask_t cleared = 0;
-    // Stored mutes reach Core 1 only through the prepared rows refreshed below,
-    // so they are cleared one location per lock section.
+    // One location per lock section keeps Core 0's interrupts-off windows short.
     for (uint8_t p = 0; p < MAX_PATTERNS; p++) {
         uint32_t lock_state = seq_lock();
         for (uint8_t track = 0; track < NUM_TRACKS; track++) {
-            if (!(mask & TRACK_BIT(track)) || !g_seq.patterns[p].tracks[track].muted) continue;
-            g_seq.patterns[p].tracks[track].muted = false;
-            cleared |= TRACK_BIT(track);
+            if (mask & TRACK_BIT(track)) g_seq.patterns[p].tracks[track].muted = false;
         }
         seq_unlock(lock_state);
-    }
-    for (uint8_t track = 0; track < NUM_TRACKS; track++) {
-        if (cleared & TRACK_BIT(track)) refresh_track_rows(track);
     }
 }
 

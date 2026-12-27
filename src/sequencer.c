@@ -43,35 +43,19 @@ static void __not_in_flash_func(playback_unlock)(uint32_t irq_state) {
 
 _Static_assert(PPQN % MIDI_PPQN == 0, "MIDI clock must divide the internal clock");
 
-typedef struct {
-    uint8_t flags;
-    uint8_t note;
-    uint8_t velocity;
-    uint8_t midi_channel;
-    uint8_t output_mode;
-    uint8_t cv_channel;
-    uint8_t gate_pulses;
-} prepared_track_event_t;
+// What a cell plays: note steps, or on tracks 1-8 of type KIT the kit's step words.
+enum { ROW_EVENTS = 0, ROW_KIT = 1 };
 
-enum { PREPARED_EVENTS = 0, PREPARED_KIT = 1 };
-
+// One track's step, copied from the shared state in one seq_lock section by
+// read_track_step(). `step` or `kit` is all zero for a position past the length.
 typedef struct {
-    uint8_t kind;                    // PREPARED_EVENTS or PREPARED_KIT
-    uint8_t length;                  // shared, outside the union
-    union {
-        prepared_track_event_t step[STEPS_PER_BAR];
-        struct {
-            uint32_t lanes[STEPS_PER_BAR]; // zero at and beyond the length, and muted
-            uint8_t note[KIT_VOICES];
-            uint8_t vel[3];          // normal, accent, max
-            uint8_t channel, gate_pulses, flam_pulses;
-        } kit;
-    };
-} prepared_track_pattern_t;
-
-typedef struct {
-    prepared_track_pattern_t track[NUM_TRACKS];
-} prepared_playback_t;
+    track_config_t cfg;
+    uint16_t length, pos;
+    uint8_t location, kind;          // kind: ROW_EVENTS or ROW_KIT
+    step_t step;                     // ROW_EVENTS
+    uint32_t kit;                    // ROW_KIT: the step word, and the track's settings
+    kit_config_t kitcfg;
+} track_read_t;
 
 typedef struct {
     uint8_t note;
@@ -107,12 +91,9 @@ typedef struct {
 
 static kit_runtime_t kit_runtime[NUM_TRACKS];
 
-static prepared_playback_t prepared_playback;
-static prepared_track_pattern_t prepared_patterns[MAX_PATTERNS][KIT_TRACK_SLOTS];
-static uint32_t prepared_revision[MAX_PATTERNS][NUM_TRACKS];
 static uint64_t clip_mask[PATTERN_BANKS][NUM_TRACKS / PANEL_TRACKS];
-static uint32_t playback_revision[NUM_TRACKS];
-static uint8_t playback_pattern[NUM_TRACKS];
+static uint8_t played_kind[NUM_TRACKS];             // of the track's last step played
+static uint16_t due_mute_length[NUM_TRACKS];        // see apply_due_mutes()
 
 static volatile sequencer_jitter_stats_t jitter_stats;
 static uint32_t jitter_last_irq_us;
@@ -224,88 +205,83 @@ static void jitter_record_exit(uint32_t start_us) {
     }
 }
 
-static inline uint8_t clamp_pattern_steps(uint8_t steps) {
-    if (steps < 1) return 1;
-    if (steps > STEPS_PER_BAR) return STEPS_PER_BAR;
-    return steps;
+// ─── Reading a step ─────────────────────────────────────────────
+// The timer reads the steps where they are stored: at a step boundary, for each
+// track, one short seq_lock section copies what the step needs. It decides from
+// the copy after the section and keeps nothing for the next step, so an edit is
+// heard the next time its step comes up. In RAM; fields are copied one by one, as
+// a struct assignment may call memcpy in flash.
+
+// Under seq_lock. A location out of range reads as location 0.
+static inline uint8_t playing_location(uint8_t track) {
+    uint8_t location = g_seq.transport.current_pattern[track];
+    return location < MAX_PATTERNS ? location : 0;
 }
 
-typedef struct {
-    track_config_t config;
-    uint8_t length;
-    bool is_kit;
-    union {
-        step_t steps[STEPS_PER_BAR];
-        struct {
-            uint32_t words[STEPS_PER_BAR];
-            kit_config_t kit;
-        };
-    };
-} track_snapshot_t;
-
-static void snapshot_row_locked(track_snapshot_t *row, uint8_t track, uint8_t pattern) {
-    const pattern_t *pat = &g_seq.patterns[pattern];
-    row->config = pat->tracks[track];
-    row->length = pattern_get_track_length(pat, track);
-    row->is_kit = kit_is_cell(pat, track);
-    if (row->is_kit) {
-        memcpy(row->words, pat->kit_steps[track], sizeof(row->words));
-        row->kit = g_seq.kit_config[track];
-    } else {
-        memcpy(row->steps, pat->steps[track], sizeof(row->steps));
-    }
+// Under seq_lock.
+static inline uint16_t cell_length(uint8_t location, uint8_t track) {
+    const pattern_t *p = &g_seq.patterns[location];
+    uint16_t length = p->track_length[track] ? p->track_length[track] : p->length;
+    if (length < 1) return 1;
+    return length > STEPS_PER_BAR ? STEPS_PER_BAR : length;
 }
 
-static bool prepare_row(prepared_track_pattern_t *dst, const track_snapshot_t *row) {
-    dst->length = row->length;
-    const track_config_t *tc = &row->config;
-    uint8_t gate_pulses = (tc->gate_length_pct * PULSES_PER_STEP) / 100;
-    if (gate_pulses < 1) gate_pulses = 1;
+static uint16_t __no_inline_not_in_flash_func(playing_length)(uint8_t track) {
+    uint32_t lock_state = seq_lock();
+    uint16_t length = cell_length(playing_location(track), track);
+    seq_unlock(lock_state);
+    return length;
+}
 
-    if (row->is_kit) {
-        dst->kind = PREPARED_KIT;
-        for (uint8_t step = 0; step < STEPS_PER_BAR; step++) {
-            dst->kit.lanes[step] = (tc->muted || step >= dst->length) ? 0 : row->words[step];
+// The step of the track's playing location at out->pos, which the caller sets.
+// False, and nothing to play, when the position is at or past the length read in the
+// same section: a clip shortened since the caller looked never plays a hidden step.
+static bool __no_inline_not_in_flash_func(read_track_step)(uint8_t track, track_read_t *out) {
+    uint16_t pos = out->pos;
+    out->step.note = out->step.velocity = out->step.flags = 0;
+    out->kit = 0;
+    uint32_t lock_state = seq_lock();
+    uint8_t location = playing_location(track);
+    const pattern_t *p = &g_seq.patterns[location];
+    const track_config_t *cfg = &p->tracks[track];
+    out->cfg.type = cfg->type;
+    out->cfg.midi_channel = cfg->midi_channel;
+    out->cfg.drum_note = cfg->drum_note;
+    out->cfg.output_mode = cfg->output_mode;
+    out->cfg.cv_channel = cfg->cv_channel;
+    out->cfg.gate_length_pct = cfg->gate_length_pct;
+    out->cfg.muted = cfg->muted;
+    out->location = location;
+    out->length = cell_length(location, track);
+    out->kind = track < KIT_TRACK_SLOTS && cfg->type == TRACK_TYPE_KIT ? ROW_KIT : ROW_EVENTS;
+    bool inside = pos < out->length;
+    if (inside && out->kind == ROW_KIT) {
+        out->kit = p->kit_steps[track][pos];
+        const kit_config_t *kit = &g_seq.kit_config[track];
+        for (uint8_t v = 0; v < KIT_VOICES; v++) {
+            out->kitcfg.note[v] = kit->note[v];
+            __asm__ volatile("" ::: "memory");  // keeps GCC from calling memcpy
         }
-        // Masked here so the ISR builds its release bytes from them as they are.
-        for (uint8_t v = 0; v < KIT_VOICES; v++) dst->kit.note[v] = row->kit.note[v] & 0x7F;
-        dst->kit.vel[0] = row->kit.vel_normal;
-        dst->kit.vel[1] = row->kit.vel_accent;
-        dst->kit.vel[2] = row->kit.vel_max;
-        dst->kit.channel = tc->midi_channel & 0x0F;
-        dst->kit.gate_pulses = gate_pulses;
-        dst->kit.flam_pulses = row->kit.flam_pulses;
-        // From the words before the blanking: a stored mute does not hide the clip.
-        return kit_cell_has_clip(row->words, dst->length);
+        out->kitcfg.vel_normal = kit->vel_normal;
+        out->kitcfg.vel_accent = kit->vel_accent;
+        out->kitcfg.vel_max = kit->vel_max;
+        out->kitcfg.flam_pulses = kit->flam_pulses;
+    } else if (inside) {
+        const step_t *step = &p->steps[track][pos];
+        out->step.note = step->note;
+        out->step.velocity = step->velocity;
+        out->step.flags = step->flags;
     }
+    seq_unlock(lock_state);
+    return inside;
+}
 
-    dst->kind = PREPARED_EVENTS;
-    bool has_clip = false;
-    for (uint8_t step = 0; step < dst->length; step++) {
-        if (row->steps[step].flags & STEP_FLAG_ACTIVE) has_clip = true;
-    }
-
-    for (uint8_t step = 0; step < STEPS_PER_BAR; step++) {
-        const step_t *src_step = &row->steps[step];
-        prepared_track_event_t *dst_event = &dst->step[step];
-
-        dst_event->flags = src_step->flags;
-        if (tc->muted || step >= dst->length) {
-            dst_event->flags &= (uint8_t)~STEP_FLAG_ACTIVE;
-        }
-
-        dst_event->note = (tc->type == TRACK_TYPE_DRUM)
-                          ? tc->drum_note
-                          : src_step->note;
-        dst_event->velocity = (src_step->flags & STEP_FLAG_ACCENT)
-                              ? 127
-                              : src_step->velocity;
-        dst_event->midi_channel = tc->midi_channel;
-        dst_event->output_mode = (uint8_t)tc->output_mode;
-        dst_event->cv_channel = tc->cv_channel;
-        dst_event->gate_pulses = gate_pulses;
-    }
-    return has_clip;
+// pct * 24 / 100 pulses, at least 1, with no division (the timer calls it). Equal to
+// the division for every pct a track can have (10-100; tested to 255).
+static inline uint8_t gate_pulses_for(uint8_t pct) {
+    _Static_assert(PULSES_PER_STEP == 24, "the factor below is for 24 pulses a step");
+    uint32_t pulses = ((uint32_t)pct * 24u * 5243u) >> 19;
+    return pulses ? (uint8_t)pulses : 1;
 }
 
 // Immediate note-off: live mutes, note-off countdowns and a kind change.
@@ -349,29 +325,33 @@ static void prepare_note_off(uint8_t track) {
     note_off_countdown[track] = 0;
 }
 
-static void prepare_trigger(uint8_t track, const prepared_track_event_t *event,
-                            track_mask_t track_mutes) {
-    // Check global mute bitmask
-    if (track_mutes & TRACK_BIT(track)) return;
-    if (!(event->flags & STEP_FLAG_ACTIVE)) return;
+// The step's note on an audible track, or its release when the step is off.
+static void __not_in_flash_func(play_note_step)(uint8_t track, const track_read_t *read) {
+    const uint8_t flags = read->step.flags;
+    if (!(flags & STEP_FLAG_ACTIVE) || read->cfg.muted) {
+        prepare_note_off(track);
+        return;
+    }
 
-    uint8_t note = event->note;
-    uint8_t vel = event->velocity;
+    const uint8_t note = read->cfg.type == TRACK_TYPE_DRUM ? read->cfg.drum_note : read->step.note;
+    const uint8_t vel = (flags & STEP_FLAG_ACCENT) ? 127 : read->step.velocity;
+    const uint8_t midi_channel = read->cfg.midi_channel;
+    const uint8_t output_mode = (uint8_t)read->cfg.output_mode;
+    const uint8_t cv_channel = read->cfg.cv_channel;
+    const uint8_t countdown = (flags & (STEP_FLAG_SLIDE | STEP_FLAG_TIE))
+                              ? 0 : gate_pulses_for(read->cfg.gate_length_pct);
     const active_note_state_t *previous = &active_note_state[track];
     bool same_route = note_is_on[track] &&
-        previous->output_mode == event->output_mode &&
-        (event->output_mode == OUTPUT_CV_GATE ||
-         previous->midi_channel == event->midi_channel) &&
-        (event->output_mode == OUTPUT_MIDI_ONLY ||
-         previous->cv_channel == event->cv_channel);
+        previous->output_mode == output_mode &&
+        (output_mode == OUTPUT_CV_GATE || previous->midi_channel == midi_channel) &&
+        (output_mode == OUTPUT_MIDI_ONLY || previous->cv_channel == cv_channel);
 
     // Slide/tie belong to the outgoing step, matching the pattern flags and
     // the connection drawn to its right in the editor.
     bool connected = same_route && (previous->flags & (STEP_FLAG_SLIDE | STEP_FLAG_TIE));
     if (connected && active_notes[track] == note) {
-        active_note_state[track].flags = event->flags;
-        note_off_countdown[track] = (event->flags & (STEP_FLAG_SLIDE | STEP_FLAG_TIE))
-                                  ? 0 : event->gate_pulses;
+        active_note_state[track].flags = flags;
+        note_off_countdown[track] = countdown;
         return;
     }
 
@@ -383,31 +363,30 @@ static void prepare_trigger(uint8_t track, const prepared_track_event_t *event,
     }
 
     // Queue MIDI messages
-    if (event->output_mode == OUTPUT_MIDI_ONLY || event->output_mode == OUTPUT_BOTH) {
+    if (output_mode == OUTPUT_MIDI_ONLY || output_mode == OUTPUT_BOTH) {
         if (slide) {
-            midi_buf_note_on(event->midi_channel, note, vel);
+            midi_buf_note_on(midi_channel, note, vel);
             midi_buf_note_off(active_note_state[track].midi_channel, active_notes[track]);
         } else {
-            midi_buf_note_on(event->midi_channel, note, vel);
+            midi_buf_note_on(midi_channel, note, vel);
         }
     }
 
     // Stage CV/Gate
-    if ((event->output_mode == OUTPUT_CV_GATE || event->output_mode == OUTPUT_BOTH)
-        && event->cv_channel < NUM_CV_CHANNELS) {
-        cv_set_note(event->cv_channel, note);
-        pending_gate_on |= (1u << event->cv_channel);
+    if ((output_mode == OUTPUT_CV_GATE || output_mode == OUTPUT_BOTH)
+        && cv_channel < NUM_CV_CHANNELS) {
+        cv_set_note(cv_channel, note);
+        pending_gate_on |= (1u << cv_channel);
     }
 
     active_notes[track] = note;
     active_note_state[track].note = note;
-    active_note_state[track].flags = event->flags;
-    active_note_state[track].midi_channel = event->midi_channel;
-    active_note_state[track].output_mode = event->output_mode;
-    active_note_state[track].cv_channel = event->cv_channel;
+    active_note_state[track].flags = flags;
+    active_note_state[track].midi_channel = midi_channel;
+    active_note_state[track].output_mode = output_mode;
+    active_note_state[track].cv_channel = cv_channel;
     note_is_on[track] = true;
-    note_off_countdown[track] = (event->flags & (STEP_FLAG_SLIDE | STEP_FLAG_TIE))
-                              ? 0 : event->gate_pulses;
+    note_off_countdown[track] = countdown;
 }
 
 static void commit_step(void) {
@@ -472,15 +451,18 @@ static void kit_release_all(void) {
 // into midi_buf in kit_voice_order. A flam plays its first hit at the note level and
 // arms its second hit, one level up, `flam_pulses` later; the step's note-off then
 // waits for the second hit's gate, up to the step boundary. In RAM.
-static void __not_in_flash_func(play_kit_step)(uint8_t track, const prepared_track_pattern_t *row,
-                                               uint16_t step) {
+static void __not_in_flash_func(play_kit_step)(uint8_t track, const track_read_t *read) {
     kit_release(track);              // leftovers only: the countdown ends by now
-    uint32_t word = row->kit.lanes[step];
+    uint32_t word = read->cfg.muted ? 0 : read->kit;
     if (!(word & 0x00FFFFFCu)) return;  // no voice lane set
     kit_runtime_t *k = &kit_runtime[track];
+    const uint8_t channel = read->cfg.midi_channel & 0x0F;
+    const uint8_t gate_pulses = gate_pulses_for(read->cfg.gate_length_pct);
+    // note, accent, max
+    const uint8_t level[3] = {read->kitcfg.vel_normal, read->kitcfg.vel_accent, read->kitcfg.vel_max};
     // One release channel: no voice of an earlier step may still sound on another.
-    PLAYBACK_INVARIANT(k->sounding == 0 || k->channel == row->kit.channel);
-    k->channel = row->kit.channel;
+    PLAYBACK_INVARIANT(k->sounding == 0 || k->channel == channel);
+    k->channel = channel;
     uint8_t accent = (word & 3u) != 0;  // lane 0: AC
     uint16_t flam = 0;
     for (uint8_t i = 0; i < KIT_VOICES; i++) {
@@ -488,19 +470,20 @@ static void __not_in_flash_func(play_kit_step)(uint8_t track, const prepared_tra
         uint8_t value = (uint8_t)((word >> (2u * (v + 1u))) & 3u);
         if (value == KIT_OFF) continue;
         // note: AC ? accent : normal; accent: AC ? max : accent; flam: as a note.
-        uint8_t velocity = row->kit.vel[(value == KIT_ACCENT) + accent];
-        midi_buf_note_on(row->kit.channel, row->kit.note[v], velocity);
-        k->note[v] = row->kit.note[v];
+        uint8_t velocity = level[(value == KIT_ACCENT) + accent];
+        uint8_t note = read->kitcfg.note[v] & 0x7F;    // the release sends it as it is
+        midi_buf_note_on(channel, note, velocity);
+        k->note[v] = note;
         k->sounding |= (uint16_t)(1u << v);
         if (value == KIT_FLAM) flam |= (uint16_t)(1u << v);
     }
-    k->countdown = row->kit.gate_pulses;
+    k->countdown = gate_pulses;
     if (flam) {
-        unsigned off = (unsigned)row->kit.gate_pulses + row->kit.flam_pulses;
+        unsigned off = (unsigned)gate_pulses + read->kitcfg.flam_pulses;
         k->countdown = (uint8_t)(off < PULSES_PER_STEP ? off : PULSES_PER_STEP);
         k->flam = flam;
-        k->flam_countdown = row->kit.flam_pulses;
-        k->flam_velocity = row->kit.vel[1 + accent];  // AC ? max : accent
+        k->flam_countdown = read->kitcfg.flam_pulses;
+        k->flam_velocity = level[1 + accent];  // AC ? max : accent
     }
 }
 
@@ -538,39 +521,19 @@ static void __not_in_flash_func(kit_play_flam)(uint8_t track) {
     }
 }
 
-// ─── Installing prepared rows ───────────────────────────────────
+// ─── A track's step ─────────────────────────────────────────────
 
-// Installs the row of the track's playing location when it changed. A row of the other
-// kind first releases what the old kind left sounding, in sends of their own before the
-// new row plays: the event note on its stored route (a tie or slide note has no
-// countdown), or every kit voice with a pending flam cancelled. Called with the playback
-// lock held, or by transport_start() stopped with that state cleared: nothing to release.
-static void load_prepared_track(uint8_t track) {
-    uint8_t old_kind = prepared_playback.track[track].kind;
-    uint32_t lock_state = seq_lock();
-    uint8_t pattern = g_seq.transport.current_pattern[track];
-    if (pattern >= MAX_PATTERNS) pattern = 0;
-    uint32_t revision = prepared_revision[pattern][track];
-    if (playback_pattern[track] == pattern && playback_revision[track] == revision) {
-        seq_unlock(lock_state);
-        return;
-    }
-    if (track < KIT_TRACK_SLOTS) {
-        prepared_playback.track[track] = prepared_patterns[pattern][track];
-        seq_unlock(lock_state);
-    } else {
-        track_snapshot_t row;
-        snapshot_row_locked(&row, track, pattern);
-        seq_unlock(lock_state);
-        prepare_row(&prepared_playback.track[track], &row);
-    }
-    playback_revision[track] = revision;
-    playback_pattern[track] = pattern;
-    if (prepared_playback.track[track].kind == old_kind) return;
-    if (old_kind == PREPARED_KIT) {
-        kit_release(track);
-    } else {
+// A step of the other kind than the track's last one first releases what the old kind
+// left sounding, in sends of their own before the new step plays: the event note on
+// its stored route (a tie or slide note has no countdown), or every kit voice with a
+// pending flam cancelled.
+static void __not_in_flash_func(note_played_kind)(uint8_t track, uint8_t kind) {
+    if (played_kind[track] == kind) return;
+    played_kind[track] = kind;
+    if (kind == ROW_KIT) {
         send_note_off_if_active(track);
+    } else {
+        kit_release(track);
     }
 }
 
@@ -588,15 +551,14 @@ static bool apply_track_queue_if_ready(uint8_t track) {
         t->queued_pattern[track] = NO_QUEUED_PATTERN;
     }
     seq_unlock(lock_state);
-    load_prepared_track(track);
     return changed;
 }
 
 // The launch quantization's rule, one for queued pads and MUTE changes: BAR and BEAT
 // on a global step that is a multiple of 16 or 4, STEP on every step, TRACK LOOP when
-// the track has played the `track_len` steps of its row.
+// the track has played the `track_len` steps of its clip.
 static bool launch_point_due(uint8_t quant, uint32_t global_step, uint32_t track_steps,
-                             uint8_t track_len) {
+                             uint16_t track_len) {
     switch (quant) {
         case LAUNCH_QUANT_BAR:  return (global_step % 16u) == 0;
         case LAUNCH_QUANT_BEAT: return (global_step % 4u) == 0;
@@ -608,25 +570,25 @@ static bool launch_point_due(uint8_t quant, uint32_t global_step, uint32_t track
 // At a step boundary with a MUTE change waiting: writes the due targets into the live
 // mutes, before the pulse's live mutes and the song advance, so the rest of the pulse
 // treats them as a mute set just before it. Due is the queued pads' rule; Song mode
-// reads TRACK LOOP as BAR. Under TRACK LOOP the waiting track's row is loaded first and
-// its length decides, as for a queued pad. Returns the tracks whose row it loaded:
-// phase 1 does not load them again, so a row Core 0 publishes in between cannot give
-// the pad another length than the mute had.
+// reads TRACK LOOP as BAR. Under TRACK LOOP the length of the track's clip decides, as
+// for a queued pad. Returns the tracks whose length it read, into due_mute_length[]:
+// phase 1 uses that one for the pad, so an edit of the length in between cannot make
+// the pad and the mute disagree.
 static track_mask_t apply_due_mutes(transport_t *t) {
     track_mask_t pending = g_seq.mute_pending;
     uint8_t quant = g_seq.launch_quant;
     if (t->mode == PLAY_MODE_SONG && quant == LAUNCH_QUANT_TRACK_LOOP) quant = LAUNCH_QUANT_BAR;
     uint32_t global_step_count = t->pulse_count / PULSES_PER_STEP;
     track_mask_t due = 0;
-    track_mask_t loaded = 0;
+    track_mask_t measured = 0;
     for (uint8_t tr = 0; tr < NUM_TRACKS; tr++) {
         if (!(pending & TRACK_BIT(tr))) continue;
         if (quant == LAUNCH_QUANT_TRACK_LOOP) {
-            load_prepared_track(tr);
-            loaded |= TRACK_BIT(tr);
+            due_mute_length[tr] = playing_length(tr);
+            measured |= TRACK_BIT(tr);
         }
-        uint8_t track_len = clamp_pattern_steps(prepared_playback.track[tr].length);
-        if (launch_point_due(quant, global_step_count, t->track_step_count[tr], track_len)) {
+        if (launch_point_due(quant, global_step_count, t->track_step_count[tr],
+                             due_mute_length[tr])) {
             due |= TRACK_BIT(tr);
         }
     }
@@ -636,7 +598,7 @@ static track_mask_t apply_due_mutes(transport_t *t) {
         seq_unlock(lock_state);
         g_seq.mute_pending = pending & ~due;
     }
-    return loaded;
+    return measured;
 }
 
 static void clear_runtime_note_state(void) {
@@ -783,10 +745,10 @@ static void __time_critical_func(run_pulse)(void) {
 
     if ((t->pulse_count % (PPQN / MIDI_PPQN)) == 0) midi_send_clock();
 
-    // Pulse order 1a: due MUTE changes. Phase 1 keeps the rows loaded for them.
-    track_mask_t loaded_rows = 0;
+    // Pulse order 1a: due MUTE changes. Phase 1 keeps the lengths read for them.
+    track_mask_t measured = 0;
     if (g_seq.mute_pending && (t->pulse_count % PULSES_PER_STEP) == 0) {
-        loaded_rows = apply_due_mutes(t);
+        measured = apply_due_mutes(t);
     }
 
     // A mute cuts an already sounding note on the next internal pulse. A kit with
@@ -822,7 +784,6 @@ static void __time_critical_func(run_pulse)(void) {
         }
     }
 
-    prepared_playback_t *prepared = &prepared_playback;
     uint32_t pulse_in_step = t->pulse_count % PULSES_PER_STEP;
     uint32_t global_step_count = t->pulse_count / PULSES_PER_STEP;
 
@@ -852,42 +813,43 @@ static void __time_critical_func(run_pulse)(void) {
         pending_gate_on = 0;
         pending_gate_off = 0;
 
-        for (int tr = 0; tr < NUM_TRACKS; tr++) {
-            if (!(loaded_rows & TRACK_BIT(tr))) load_prepared_track((uint8_t)tr);
-            prepared = &prepared_playback;
-
-            uint8_t track_len = clamp_pattern_steps(prepared->track[tr].length);
+        for (uint8_t tr = 0; tr < NUM_TRACKS; tr++) {
+            // A queued pad needs the clip's length before the step is read. The launch,
+            // the waiting mute and the end of the loop then go by that one length; a
+            // clip shortened after it was read leaves this step silent.
+            uint16_t length = (measured & TRACK_BIT(tr)) ? due_mute_length[tr] : 0;
             if (t->mode == PLAY_MODE_PATTERN &&
                 t->queued_pattern[tr] != NO_QUEUED_PATTERN) {
                 uint8_t quant = g_seq.launch_quant;
-                if (launch_point_due(quant, global_step_count, t->track_step_count[tr],
-                                     track_len)) {
-                    if (apply_track_queue_if_ready((uint8_t)tr)) {
-                        prepared = &prepared_playback;
-                        track_len = clamp_pattern_steps(prepared->track[tr].length);
-                        t->track_step_count[tr] = (quant == LAUNCH_QUANT_TRACK_LOOP)
-                            ? 0u
-                            : (global_step_count % STEPS_PER_BAR) % track_len;
-                    }
+                if (!length) length = playing_length(tr);
+                if (launch_point_due(quant, global_step_count, t->track_step_count[tr], length) &&
+                    apply_track_queue_if_ready(tr)) {
+                    length = playing_length(tr);
+                    t->track_step_count[tr] = (quant == LAUNCH_QUANT_TRACK_LOOP)
+                        ? 0u
+                        : (global_step_count % STEPS_PER_BAR) % length;
                 }
             }
-            if (t->track_step_count[tr] >= track_len) {
-                t->track_step_count[tr] = 0;
-            }
+            if (length && t->track_step_count[tr] >= length) t->track_step_count[tr] = 0;
 
-            uint16_t track_step = (uint16_t)t->track_step_count[tr];
-            t->current_track_step[tr] = track_step;
-            const prepared_track_pattern_t *row = &prepared->track[tr];
-            if (row->kind == PREPARED_KIT) {
-                // A live mute released the voices in this pulse already.
-                if (!(track_mutes & TRACK_BIT(tr))) play_kit_step((uint8_t)tr, row, track_step);
+            track_read_t read;
+            read.pos = (uint16_t)t->track_step_count[tr];
+            if (!read_track_step(tr, &read) && !length) {
+                // The end of the clip, or a length shortened below the playhead. Step 0
+                // is inside every length.
+                read.pos = 0;
+                t->track_step_count[tr] = 0;
+                read_track_step(tr, &read);
+            }
+            t->current_track_step[tr] = read.pos;
+            note_played_kind(tr, read.kind);
+            // A live mute released a kit's voices in this pulse already.
+            if (track_mutes & TRACK_BIT(tr)) {
+                if (read.kind == ROW_EVENTS) prepare_note_off(tr);
+            } else if (read.kind == ROW_KIT) {
+                play_kit_step(tr, &read);
             } else {
-                const prepared_track_event_t *event = &row->step[track_step];
-                if (!(event->flags & STEP_FLAG_ACTIVE) || (track_mutes & TRACK_BIT(tr))) {
-                    prepare_note_off(tr);
-                } else {
-                    prepare_trigger(tr, event, track_mutes);
-                }
+                play_note_step(tr, &read);
             }
             t->track_step_count[tr]++;
         }
@@ -954,9 +916,8 @@ static bool reset_position_locked(void) {
 }
 
 // A track's playing length, for a location read under seq_lock.
-static uint8_t track_length_at(uint8_t location, uint8_t track) {
-    if (location >= MAX_PATTERNS) location = 0;
-    return clamp_pattern_steps(pattern_get_track_length(&g_seq.patterns[location], track));
+static uint16_t track_length_at(uint8_t location, uint8_t track) {
+    return cell_length(location < MAX_PATTERNS ? location : 0, track);
 }
 
 // Song Position Pointer in Song mode: the song walked entry by entry from its first
@@ -1418,7 +1379,7 @@ void sequencer_init(void) {
     ext_inhibit = false;
     g_seq.mute_pending = 0;
     g_seq.mute_target = 0;
-    memset(playback_pattern, NO_QUEUED_PATTERN, sizeof(playback_pattern));
+    memset(played_kind, ROW_EVENTS, sizeof(played_kind));
     for (uint8_t track = 0; track < NUM_TRACKS; track++) {
         kit_config_defaults(&g_seq.kit_config[track]);
     }
@@ -1490,17 +1451,6 @@ void transport_start(void) {
         playback_unlock(playback_irq_state);
         return;
     }
-    // Stopped no longer means core 1 is idle: a Start and a Clock from the wire could
-    // start it while the rows load. Nothing starts from the wire meanwhile.
-    ext_inhibit = true;
-    playback_unlock(playback_irq_state);
-
-    // Stopped, the timer ISR leaves the prepared rows alone: load them with
-    // interrupts on between tracks, not inside one long playback-lock section.
-    for (uint8_t track = 0; track < NUM_TRACKS; track++) load_prepared_track(track);
-
-    playback_irq_state = playback_lock();
-    ext_inhibit = false;
     if (ext_source_follows(timer_hw->timerawl)) {
         // EXT, or AUTO with Clocks arriving: playing starts on the next Clock.
         ext_following = true;
@@ -1546,7 +1496,6 @@ void transport_continue(void) {
         playback_unlock(playback_irq_state);
         return;
     }
-    for (uint8_t track = 0; track < NUM_TRACKS; track++) load_prepared_track(track);
     uint32_t lock_state = seq_lock();
     transport_t *t = (transport_t *)&g_seq.transport;
     t->state = TRANSPORT_PLAYING;
@@ -1868,23 +1817,28 @@ void sequencer_panic(void) {
     playback_unlock(playback_irq_state);
 }
 
+// An active step, or on a kit cell a voice hit, within the length. A stored mute does
+// not hide the clip.
+static bool location_has_clip(uint8_t location, uint8_t track) {
+    const pattern_t *p = &g_seq.patterns[location];
+    const uint16_t length = cell_length(location, track);
+    if (kit_is_cell(p, track)) return kit_cell_has_clip(p->kit_steps[track], (uint8_t)length);
+    for (uint16_t step = 0; step < length; step++) {
+        if (p->steps[track][step].flags & STEP_FLAG_ACTIVE) return true;
+    }
+    return false;
+}
+
 void sequencer_refresh_track_playback(uint8_t track, uint8_t pattern_index) {
     if (track >= NUM_TRACKS) return;
     if (pattern_index >= MAX_PATTERNS) return;
 
-    prepared_track_pattern_t updated;
-    uint32_t lock_state = seq_lock();
-    track_snapshot_t row;
-    snapshot_row_locked(&row, track, pattern_index);
-    seq_unlock(lock_state);
-    bool has_clip = prepare_row(&updated, &row);
-    lock_state = seq_lock();
+    // Core 0 alone writes the steps: only the mask needs the lock.
+    bool has_clip = location_has_clip(pattern_index, track);
     uint64_t bit = 1ull << ((track % PANEL_TRACKS) * 8 + pattern_index % PATTERNS_PER_BANK);
-    uint8_t bank = pattern_index / PATTERNS_PER_BANK;
-    uint64_t *page = &clip_mask[bank][track / PANEL_TRACKS];
+    uint64_t *page = &clip_mask[pattern_index / PATTERNS_PER_BANK][track / PANEL_TRACKS];
+    uint32_t lock_state = seq_lock();
     *page = has_clip ? (*page | bit) : (*page & ~bit);
-    if (track < KIT_TRACK_SLOTS) prepared_patterns[pattern_index][track] = updated;
-    prepared_revision[pattern_index][track]++;
     seq_unlock(lock_state);
 }
 

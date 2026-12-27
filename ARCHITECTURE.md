@@ -38,21 +38,25 @@ polling, the LED frame build, display SPI, pattern conversion and flash
 writes do not run under the playback lock. A dual-core split alone does not
 establish physical jitter.
 
-## Prepared Patterns
+## Reading Steps
 
-All 32 locations have a prepared row for each of T1–T8. Core 0 builds
-these at initialization and after edits. A revision and row are published
-together under the shared lock. T9–T64 store editable steps for all 32
-locations and one decoded playback row per track. At a change of location or
-revision, playback snapshots that track under the shared lock and decodes the
-snapshot after releasing it. Song mode uses the same rows.
+The timer reads the steps where they are stored; nothing is prepared ahead. At a
+step boundary, for each track, one short shared-lock section copies the playing
+location's track settings, the clip's length and the one step due, or on a kit
+cell the step word and the track's kit settings (`read_track_step()`). The timer
+decides from the copy after the section and keeps nothing for the next step, so
+an edit is heard the next time its step comes up. A track with a pad queued takes
+one more section first, for the length that decides the launch, and a third for
+the new clip's length. The launch, a waiting MUTE change and the end of the loop
+go by that one length; a clip shortened after it was read leaves that step silent.
+All of this runs from RAM, copies field by field and divides nothing:
+`tools/isr_callees.sh` lists the flash functions the timer reaches, to compare
+with `test/isr_callees.baseline`.
 
-A row is tagged with its kind: the 16 events of a SYNTH or DRUM cell, or a
-kit row (below), in one union. The event cache occupies 29,696 bytes (256 rows
-of 116 bytes), plus revision counters and active rows.
-Pattern and song data remain the editable source of truth. Code editing a
-pattern must call `sequencer_refresh_track_playback()` after releasing the shared
-lock, including for locations not currently playing.
+Code that changes a cell's steps, length or type must call
+`sequencer_refresh_track_playback()` after releasing the shared lock: it updates
+the cell's bit in the mask of locations that hold a clip, which the panel shows.
+Playback does not depend on it.
 
 ## Kit Tracks
 
@@ -67,14 +71,9 @@ lane order.
   erases nothing. Kit settings (`kit_config_t`: 11 notes, `vel_normal`,
   `vel_accent`, `vel_max`, `flam_pulses`) belong to the track, not the location,
   in `g_seq.kit_config[]`; channel, gate length and stored mute come from
-  `track_config_t`. `seq_set_kit_config()` stores the settings (clamped) and
-  refreshes that track's 32 prepared rows, like `seq_set_track_config()`.
-- **Prepared kit row.** `lanes[16]` (the cell's step words, zeroed at and beyond
-  the length and when the stored mute is set), the 11 notes, the three
-  velocities, channel, gate pulses and flam pulses. It is self-contained, so the
-  revision and refresh path is the one the event rows use. A kit cell has a clip
-  when any voice lane (not AC) is non-zero within the length; a stored mute does
-  not hide it.
+  `track_config_t`. `seq_set_kit_config()` stores the settings (clamped).
+- **A cell with a clip.** Any voice lane (not AC) is non-zero within the length; a
+  stored mute does not hide it.
 - **Two-kit limit.** A track counts as a kit when its type is KIT in any
   location; at most two tracks may be (`MAX_KIT_TRACKS`), so at most two kits
   play at once, also in Song mode and with mixed launches. `seq_set_track_config()`
@@ -151,7 +150,7 @@ lane order.
   transport's current and queued locations alone.
 - Routing (`track_config_t`: type, channel, drum note, output mode, CV channel,
   gate length) belongs to the track: `seq_set_track_config()` writes it to all
-  32 locations and refreshes that track's prepared rows. Older saves whose
+  32 locations and refreshes that track's clip mask bits. Older saves whose
   locations differ play as before until that track's config is edited.
 - `muted` in `track_config_t` is a stored mute per location (from older saves);
   routing edits leave it as it is in each location. A track is audible when
@@ -185,10 +184,10 @@ lane order.
 - Stored mutes: a change to audible of a track muted by a stored mute sets its
   live bit in that section (the track is silent already), and the change clears
   that bit, at once or when it lands. After the section the stored mute of every
-  location is cleared and the track's rows are refreshed
+  location is cleared
   (`seq_clear_stored_mutes()`), so from then on the live bit alone mutes it and a
   cancelled change leaves it live-muted. A launch point that falls inside the
-  refresh can play one step of that track silent.
+  clearing can play one step of that track silent.
 - Stop, Start while playing, a play-mode change, Panic (also the timer's on a
   MIDI overflow) and the end of a song that stops cancel waiting changes, as does
   a Start that finds an empty song; a change due on the song's last boundary
