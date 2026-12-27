@@ -104,7 +104,23 @@ add_executable(test_storage
     ${REBIRTH_SRC}/clock_in.c
 )
 target_include_directories(test_storage PRIVATE ${REBIRTH_INC} ${CMAKE_SOURCE_DIR}/fakes)
+target_compile_definitions(test_storage PRIVATE FIXTURE_DIR="${CMAKE_SOURCE_DIR}/fixtures")
 add_test(NAME storage_tests COMMAND test_storage)
+
+# Writes test/fixtures; not a test, and not built unless asked for.
+add_executable(make_fixtures EXCLUDE_FROM_ALL
+    tools/make_fixtures.c
+    fakes/fake_hardware.c
+    ${REBIRTH_SRC}/sequencer.c
+    ${REBIRTH_SRC}/pattern.c
+    ${REBIRTH_SRC}/kit.c
+    ${REBIRTH_SRC}/song.c
+    ${REBIRTH_SRC}/shared_state.c
+    ${REBIRTH_SRC}/midi_out.c
+    ${REBIRTH_SRC}/clock_in.c
+    ${REBIRTH_SRC}/midi_song.c
+)
+target_include_directories(make_fixtures PRIVATE ${CMAKE_SOURCE_DIR} ${REBIRTH_INC} ${CMAKE_SOURCE_DIR}/fakes)
 
 add_executable(test_ui
     test_ui.c

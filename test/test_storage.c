@@ -4,6 +4,7 @@
 #include "fakes/fake_hardware.h"
 #include "../src/flash_storage.c"
 #include "kit.h"
+#include "saved_images.h"
 
 sequencer_state_t g_seq;
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%d: %s\n", __LINE__, #x); exit(1); } } while (0)
@@ -20,10 +21,6 @@ static bool all_inputs_resynced(unsigned times) {
 
 #define IMG (fake_flash + STORE_OFFSET)
 #define OLD_BYTES (128u * 1024)
-// Where a format 7 save put its song and its kits.
-#define V7_GOLDEN_SONG_BYTES (sizeof(song_end_mode_t) == 1 ? 16652u : 16660u)
-#define V7_GOLDEN_KITS (sizeof(song_end_mode_t) == 1 ? 148736u : 167168u)
-
 // No eight-track save: a load has only the current slot to go by.
 static void no_old_save(void) {
     memset(fake_flash + OLD_STORE, 0xff, OLD_BYTES);
@@ -62,58 +59,28 @@ static void test_load_resyncs_panel_input(void) {
 
 // ─── Image helpers ─────────────────────────────────────────────
 
-// Serialize the RAM patterns and song as a version 4, 5 or 6 image.
+static flat_project_t flat;             // scratch: what the writers below save
+
+static void flat_from_ram(flat_project_t *f) {
+    memcpy(f->patterns, g_seq.patterns, sizeof(f->patterns));
+    memcpy(&f->song, &g_seq.song, sizeof(f->song));
+    memcpy(f->kits, g_seq.kit_config, sizeof(f->kits));
+}
+static void flat_to_ram(const flat_project_t *f) {
+    memcpy(g_seq.patterns, f->patterns, sizeof(f->patterns));
+    memcpy(&g_seq.song, &f->song, sizeof(f->song));
+    memcpy(g_seq.kit_config, f->kits, sizeof(f->kits));
+}
+
+// The project in RAM as a version 4, 5 or 6 image, the current slot blank.
 static void write_legacy_image(uint8_t version) {
+    flat_from_ram(&flat);
     memset(IMG, 0xff, STORE_ERASE);
-    uint8_t *old = fake_flash + OLD_STORE;
-    memset(old, 0xff, OLD_BYTES);
-    for (uint8_t i = 0; i < MAX_PATTERNS; i++) {
-        const pattern_t *p = &g_seq.patterns[i];
-        pattern_v6_t record = {0};
-        memcpy(record.steps, p->steps, sizeof(record.steps));
-        memcpy(record.tracks, p->tracks, sizeof(record.tracks));
-        memcpy(record.track_length, p->track_length, sizeof(record.track_length));
-        memcpy(record.name, p->name, sizeof(record.name));
-        record.swing = p->swing;
-        record.length = p->length;
-        memcpy(record.kit_steps, p->kit_steps, sizeof(record.kit_steps));
-        size_t stride = version == 6 ? sizeof(record) : sizeof(pattern_v5_t);
-        memcpy(old + PAT_OFFSET + i * stride, &record, stride);
-    }
-    // The song record byte by byte, as the eight-track firmware laid it out
-    // (not from old_song_t): 256 rows of 8 locations and repeats, then length,
-    // end mode (one byte on the device, four on the host) and name.
-    CHECK(g_seq.song.length <= 256);
-    const bool short_enums = sizeof(song_end_mode_t) == 1;
-    const size_t song_bytes = short_enums ? 2316 : 2324;
-    uint8_t song[2324];
-    memset(song, 0, sizeof(song));
-    for (unsigned i = 0; i < g_seq.song.length; i++) {
-        memcpy(song + i * 9, g_seq.song.entries[i].pattern_index, OLD_TRACKS);
-        song[i * 9 + 8] = g_seq.song.entries[i].repeats;
-    }
-    song[2304] = (uint8_t)g_seq.song.length;
-    song[2305] = (uint8_t)(g_seq.song.length >> 8);
-    song[short_enums ? 2306 : 2308] = (uint8_t)g_seq.song.end_mode;
-    memcpy(song + (short_enums ? 2307 : 2312), g_seq.song.name, 9);
-    memcpy(old + (version == 6 ? V6_SONG_OFFSET : V5_SONG_OFFSET), song, song_bytes);
-    store_header_t *header = (store_header_t *)old;
-    header->magic = MAGIC;
-    header->version = version;
-    if (version == 5) header->checksum = payload_checksum_v5(old + PAT_OFFSET, song);
-    if (version == 6) {
-        const size_t bytes = OLD_TRACKS * sizeof(kit_config_t);
-        memcpy(old + V6_KIT_OFFSET, g_seq.kit_config, bytes);
-        uint32_t crc = crc32_update(UINT32_MAX, old + PAT_OFFSET, V6_PAT_BYTES);
-        crc = crc32_update(crc, song, song_bytes);
-        header->checksum = ~crc32_update(crc, old + V6_KIT_OFFSET, bytes);
-    }
+    write_eight_track_image(fake_flash + OLD_STORE, &flat, version);
 }
 
 static void reseal_golden_v7(void) {
-    uint32_t crc = crc32_update(UINT32_MAX, IMG + PAT_OFFSET, PAT_BYTES);
-    crc = crc32_update(crc, IMG + SONG_OFFSET, V7_GOLDEN_SONG_BYTES);
-    ((store_header_t *)IMG)->checksum = ~crc32_update(crc, IMG + V7_GOLDEN_KITS, KIT_BYTES);
+    ((store_header_t *)IMG)->checksum = golden_checksum(IMG, V7_GOLDEN_SONG_BYTES, V7_GOLDEN_KITS);
 }
 
 // Recompute the current checksum after a test edited the image.
@@ -122,126 +89,34 @@ static void reseal_current(void) {
     header->checksum = payload_checksum(IMG + PAT_OFFSET, IMG + SONG_OFFSET, IMG + KIT_OFFSET);
 }
 
-// A format 7 save as the format 7 firmware wrote it, byte by byte at the
-// offsets it used, from RAM: 256 rows of 65 bytes, then length, end mode and
-// name (a one-byte enum on the device, four bytes on the host), kits after the
-// page-rounded song. Built from raw offsets, not from song_v7_t.
+// The project in RAM as the format 7 firmware saved it.
 static void write_v7_image(void) {
-    CHECK(g_seq.song.length <= 256);
-    CHECK(SONG_OFFSET + PAGE_ROUND(V7_GOLDEN_SONG_BYTES) == V7_GOLDEN_KITS);
-    memset(IMG, 0xff, STORE_ERASE);
-    memcpy(IMG + PAT_OFFSET, g_seq.patterns, PAT_BYTES);
-    uint8_t *song = IMG + SONG_OFFSET;
-    memset(song, 0, V7_GOLDEN_SONG_BYTES);
-    for (unsigned i = 0; i < g_seq.song.length; i++) {
-        memcpy(song + i * 65, g_seq.song.entries[i].pattern_index, NUM_TRACKS);
-        song[i * 65 + 64] = g_seq.song.entries[i].repeats;
-    }
-    song[16640] = (uint8_t)g_seq.song.length;
-    song[16641] = (uint8_t)(g_seq.song.length >> 8);
-    bool short_enums = sizeof(song_end_mode_t) == 1;
-    song[short_enums ? 16642 : 16644] = (uint8_t)g_seq.song.end_mode;
-    memcpy(song + (short_enums ? 16643 : 16648), g_seq.song.name, 9);
-    memcpy(IMG + V7_GOLDEN_KITS, g_seq.kit_config, KIT_BYTES);
-    store_header_t *header = (store_header_t *)IMG;
-    header->magic = MAGIC;
-    header->version = 7;
-    reseal_golden_v7();
+    flat_from_ram(&flat);
+    CHECK(flat.song.length <= 256);
+    write_dense_image(IMG, &flat, 7);
 }
 
 static pattern_t *img_patterns(void) { return (pattern_t *)(IMG + PAT_OFFSET); }
 static kit_config_t *img_kits(void) { return (kit_config_t *)(IMG + KIT_OFFSET); }
 
-typedef struct {
-    pattern_t patterns[MAX_PATTERNS];
-    song_t song;
-    kit_config_t kits[NUM_TRACKS];
-} ram_snapshot_t;
-
-static ram_snapshot_t snap;
-static void ram_take(void) {
-    memcpy(snap.patterns, g_seq.patterns, sizeof(snap.patterns));
-    memcpy(&snap.song, &g_seq.song, sizeof(snap.song));
-    memcpy(snap.kits, g_seq.kit_config, sizeof(snap.kits));
-}
+static flat_project_t snap;
+static void ram_take(void) { flat_from_ram(&snap); }
 static bool ram_unchanged(void) {
-    return memcmp(snap.patterns, g_seq.patterns, sizeof(snap.patterns)) == 0 &&
-           memcmp(&snap.song, &g_seq.song, sizeof(snap.song)) == 0 &&
-           memcmp(snap.kits, g_seq.kit_config, sizeof(snap.kits)) == 0;
+    flat_from_ram(&flat);
+    return memcmp(&snap, &flat, sizeof(snap)) == 0;
 }
-static void ram_restore(void) {
-    memcpy(g_seq.patterns, snap.patterns, sizeof(snap.patterns));
-    memcpy(&g_seq.song, &snap.song, sizeof(snap.song));
-    memcpy(g_seq.kit_config, snap.kits, sizeof(snap.kits));
-}
+static void ram_restore(void) { flat_to_ram(&snap); }
 
-// A project in which the saved fields vary with the location, the track and
-// the step, and stay off the values pattern_init, song_clear and
-// kit_config_defaults give: a save or a load that drops or moves one shows.
-// All 64 tracks are filled, so what an eight-track save cannot hold shows too.
-// With kits, tracks 1 and 4 are kits in every location.
 static void fill_project(bool with_kits) {
-    for (uint8_t i = 0; i < MAX_PATTERNS; i++) {
-        pattern_t *p = &g_seq.patterns[i];
-        pattern_init(p, i);
-        for (uint8_t t = 0; t < NUM_TRACKS; t++) {
-            track_config_t *tc = &p->tracks[t];
-            bool kit = with_kits && (t == 1 || t == 4);
-            tc->type = kit ? TRACK_TYPE_KIT : (i + t) % 2 ? TRACK_TYPE_DRUM : TRACK_TYPE_SYNTH;
-            tc->midi_channel = (uint8_t)((t + 1 + i % 15) % 16);
-            tc->drum_note = (uint8_t)((36 + t + 1 + i) % 128);
-            tc->output_mode = t < NUM_CV_CHANNELS ? (i % 2 ? OUTPUT_MIDI_ONLY : OUTPUT_CV_GATE)
-                                                  : (i % 2 ? OUTPUT_CV_GATE : OUTPUT_BOTH);
-            tc->cv_channel = t < NUM_CV_CHANNELS ? (uint8_t)((t + 1 + i % 3) % NUM_CV_CHANNELS)
-                                                 : (uint8_t)(1 + (t + i) % 3);
-            tc->gate_length_pct = (uint8_t)(10 + (t * 7 + i) % 40);
-            tc->muted = (t + i) % 2 == 0;
-            p->track_length[t] = (uint8_t)(1 + (t + i) % 15);
-            for (uint8_t s = 0; s < STEPS_PER_PATTERN; s++) {
-                pattern_set_step(p, t, s, (uint8_t)((i + t + s) % 128),
-                                 (uint8_t)(1 + (i + 3 * t + s) % 127), (uint8_t)(1 + (i + t + s) % 15));
-                if (t >= KIT_TRACK_SLOTS) continue;
-                p->kit_steps[t][s] = kit_set(kit_set(0, KIT_LANE_AC, (i + s) % 2),
-                                             (uint8_t)(1 + (t + s) % KIT_VOICES), (uint8_t)(1 + (i + t) % 3));
-            }
-        }
-        p->length = (uint8_t)(1 + i % 15);
-        p->swing = (uint8_t)(51 + i);
-        memcpy(p->name, "LOC-00..", sizeof(p->name));
-        p->name[4] = (char)('0' + i / 10);
-        p->name[5] = (char)('0' + i % 10);
-    }
-    song_clear();
-    memset(g_seq.song.entries, 0, sizeof(g_seq.song.entries));  // as a save leaves it
-    for (uint8_t entry = 0; entry < 5; entry++) {
-        uint8_t locations[NUM_TRACKS];
-        for (uint8_t t = 0; t < NUM_TRACKS; t++) {
-            locations[t] = (uint8_t)((entry * 7 + t + 1) % MAX_PATTERNS);
-        }
-        CHECK(song_append_patterns(locations, (uint8_t)(2 + entry)));
-    }
-    song_set_end_mode(SONG_END_STOP);
-    memcpy(g_seq.song.name, "SONGNAME", sizeof(g_seq.song.name));
-    for (uint8_t t = 0; t < NUM_TRACKS; t++) {
-        kit_config_t *c = &g_seq.kit_config[t];
-        for (uint8_t voice = 0; voice < KIT_VOICES; voice++) c->note[voice] = (uint8_t)(20 + t + voice);
-        c->vel_normal = (uint8_t)(30 + t);
-        c->vel_accent = (uint8_t)(31 + t);
-        c->vel_max = (uint8_t)(32 + t);
-        c->flam_pulses = (uint8_t)(KIT_FLAM_MIN + t % KIT_FLAM_MAX);
-    }
+    fill_flat_project(&flat, with_kits);
+    flat_to_ram(&flat);
 }
 
-// Grows the song to `rows` rows, each with its own locations and repeats.
+// Grows the song to `rows` rows.
 static void fill_song_rows(unsigned rows) {
-    for (unsigned entry = g_seq.song.length; entry < rows; entry++) {
-        uint8_t locations[NUM_TRACKS];
-        for (uint8_t t = 0; t < NUM_TRACKS; t++) {
-            locations[t] = (uint8_t)((entry * 5 + t * 3 + 1) % MAX_PATTERNS);
-        }
-        CHECK(song_append_patterns(locations, (uint8_t)(1 + entry % 255)));
-    }
-    CHECK(g_seq.song.length == rows);
+    flat_from_ram(&flat);
+    fill_flat_song(&flat, rows);
+    flat_to_ram(&flat);
 }
 
 // Leaves nothing in RAM that a load could pass off as loaded.
@@ -582,6 +457,41 @@ static void test_continue_after_loading_a_shorter_song(void) {
     CHECK(g_seq.transport.song_position == 0 && g_seq.transport.song_repeat_count == 0);
 }
 
+// ─── Files saved by earlier firmware ────────────────────────────
+// test/fixtures (see its README): the RP2040's layout, one-byte enums.
+static size_t read_fixture(const char *name, uint8_t *to, size_t size) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s", FIXTURE_DIR, name);
+    FILE *file = fopen(path, "rb");
+    CHECK(file != NULL);
+    size_t n = fread(to, 1, size, file);
+    CHECK(fgetc(file) == EOF);
+    fclose(file);
+    return n;
+}
+
+static void test_fixtures_v4_to_v8_load(void) {
+    if (sizeof(song_end_mode_t) != 1) {
+        printf("fixtures skipped: this build has four-byte enums\n");
+        return;
+    }
+    static const char *const names[] = { "v4.bin", "v5.bin", "v6.bin", "v7-arm.bin", "v8-arm.bin" };
+    for (uint8_t version = 4; version <= 8; version++) {
+        memset(IMG, 0xff, STORE_ERASE);
+        no_old_save();
+        bool dense = version >= 7;
+        CHECK(read_fixture(names[version - 4], dense ? IMG : fake_flash + OLD_STORE,
+                           dense ? STORE_ERASE : OLD_BYTES) > 0);
+        fill_fixture_project(&flat, version);
+        flat_to_ram(&flat);
+        ram_take();
+        scribble_ram();
+        CHECK(flash_storage_load() == (dense ? FLASH_LOAD_OK : FLASH_LOAD_OLD_SAVE));
+        if (dense) CHECK(ram_unchanged());
+        else check_migrated(version);
+    }
+}
+
 // ─── A current slot with no valid save, next to an old save ────
 // A save cut short leaves the current slot looking exactly like one that was
 // never written, so the two cannot be told apart. Whenever the current slot
@@ -858,6 +768,7 @@ int main(void) {
     test_load_resyncs_panel_input();
     test_round_trip();
     test_legacy_images();
+    test_fixtures_v4_to_v8_load();
     test_v7_image();
     test_v8_full_song();
     test_continue_after_loading_a_shorter_song();

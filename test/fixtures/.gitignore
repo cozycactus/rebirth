@@ -1,0 +1,2 @@
+# *.bin is build output elsewhere; here it is test data.
+!*.bin
